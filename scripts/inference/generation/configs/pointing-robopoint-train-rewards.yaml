@@ -1,0 +1,8 @@
+# Reward terms for offline GRPO groups on RoboPoint free-space rows (scripts/before_training/prepare_robopoint_regions.py):
+# the Where2Place term plus partial credit for a miss within a tenth of the diagonal, so a group whose points all land
+# near the target still ranks them. Evaluate with pointing-where2place-rewards.yaml, which gives a miss nothing.
+rewards:
+  - source: pointing
+    answer_tag: answer
+    max_points: 100
+    distance_scale: 0.1
