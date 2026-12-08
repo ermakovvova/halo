@@ -1,11 +1,31 @@
-"""Target regions of a pointing reward: a binary mask in COCO uncompressed RLE, queried run by run without decoding."""
+"""Target regions of a pointing reward: a binary mask in COCO uncompressed RLE, encoded from a mask's rows and queried
+run by run without decoding."""
 
 import bisect
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+
+def encode_coco_rle(rows: Sequence[Sequence[bool]]) -> dict[str, Any]:
+    """COCO uncompressed RLE (``{"size": [h, w], "counts": [...]}``) of a row-major binary mask: column-major runs, the
+    first counting background pixels."""
+    height, width = len(rows), len(rows[0]) if rows else 0
+    if not width or any(len(row) != width for row in rows):
+        lengths = [len(row) for row in rows]
+        raise ValueError(f"a mask to encode is a non-empty list of equal-length rows, got row lengths {lengths}")
+    counts, current, run = [], False, 0
+    for col in range(width):
+        for row in range(height):
+            value = bool(rows[row][col])
+            if value != current:
+                counts.append(run)
+                current, run = value, 0
+            run += 1
+    counts.append(run)
+    return {"size": [height, width], "counts": counts}
 
 
 @dataclass(frozen=True)
@@ -32,8 +52,8 @@ class MaskRegion:
                 ) from None
         if not isinstance(rle, Mapping) or "size" not in rle or "counts" not in rle:
             raise ValueError(
-                f"a target region is a COCO RLE mapping with 'size' and 'counts', got {raw!r:.200}; re-encode the row's "
-                "mask with compressed=False"
+                f"a target region is a COCO RLE mapping with 'size' and 'counts', got {raw!r:.200}; re-encode the "
+                "row's mask with compressed=False"
             )
         size, counts = rle["size"], rle["counts"]
         if (

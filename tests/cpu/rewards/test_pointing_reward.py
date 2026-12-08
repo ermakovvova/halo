@@ -7,32 +7,31 @@ import json
 import pytest
 
 from halo.entrypoints.offline_reward_scoring import build_reward_functions
-from halo.rewards.graders.regions import MaskRegion
+from halo.rewards.graders.regions import MaskRegion, encode_coco_rle
 from halo.rewards.graders.verifiable import RLVR_GRADERS, RLVR_REWARD_SOURCES, PointingTerm, extract_points
 from halo.rewards.terms import parse_reward_terms
 from halo.rewards.trl_reward_functions import build_trl_reward_functions
 
-
-def _rle(mask: list[list[int]]) -> dict:
-    """COCO uncompressed RLE of a row-major 0/1 mask: column-major runs, the first counting zeros."""
-    height, width = len(mask), len(mask[0])
-    flat = [mask[row][col] for col in range(width) for row in range(height)]
-    counts, current, run = [], 0, 0
-    for value in flat:
-        if value != current:
-            counts.append(run)
-            current, run = value, 0
-        run += 1
-    counts.append(run)
-    return {"size": [height, width], "counts": counts}
-
-
 # 4 rows x 5 cols; the target is the top-right 2x2 block (rows 0-1, cols 3-4).
-TARGET = _rle([[0, 0, 0, 1, 1], [0, 0, 0, 1, 1], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0]])
+TARGET = encode_coco_rle([[0, 0, 0, 1, 1], [0, 0, 0, 1, 1], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0]])
 
 
 def _grade(term: PointingTerm, completions: list[str], target=TARGET) -> list[float]:
     return RLVR_GRADERS[PointingTerm](term)(completions=completions, answer=[target] * len(completions))
+
+
+def test_encoding_matches_cocos_counts_and_round_trips():
+    """pycocotools' counts for this mask; a row-major or ones-first encoding would differ."""
+    assert TARGET == {"size": [4, 5], "counts": [12, 2, 2, 2, 2]}
+    assert encode_coco_rle([[1, 0], [0, 0]]) == {"size": [2, 2], "counts": [0, 1, 3]}
+    region = MaskRegion.from_coco_rle(encode_coco_rle([[1, 0, 1], [0, 1, 1]]))
+    assert [[region.contains(r, c) for c in range(3)] for r in range(2)] == [[True, False, True], [False, True, True]]
+
+
+@pytest.mark.parametrize("rows", [[], [[]], [[1, 0], [1]]])
+def test_encoding_refuses_an_empty_or_ragged_mask(rows):
+    with pytest.raises(ValueError, match="equal-length rows"):
+        encode_coco_rle(rows)
 
 
 def test_region_lookup_is_column_major_like_coco():
@@ -46,7 +45,7 @@ def test_region_lookup_is_column_major_like_coco():
 def test_a_run_crossing_columns_is_split_at_the_column_edge():
     """One run covers rows 2-3 of col 0 and rows 0-1 of col 1; carried across the edge at its start row, it would put
     col 1's part on rows 2-3 and measure (0, 1) a pixel off the target."""
-    region = MaskRegion.from_coco_rle(_rle([[0, 1], [0, 1], [1, 0], [1, 0]]))
+    region = MaskRegion.from_coco_rle(encode_coco_rle([[0, 1], [0, 1], [1, 0], [1, 0]]))
     assert region.ends == (2, 6, 8)
     assert region.distance(0, 1) == 0 and region.distance(3, 0) == 0
     assert region.distance(3, 1) == 1.0 and region.distance(0, 0) == 1.0
