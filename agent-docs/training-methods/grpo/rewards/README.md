@@ -35,7 +35,7 @@ There is no constant-offset knob, failure offset included: a constant cancels in
 | `judge` | a [generative judge](judge.md): a score over `requirements`, or a veto over `checks` | both; a veto judge environments only |
 | `reward_model` | a [served](reward-model.md) Bradley-Terry or sequence-classification model | both |
 | `whitecircle` | a [White Circle](whitecircle.md) policy check of the completion | both |
-| `accuracy`, `format` | the [RLVR graders](../online.md#rewards) | online |
+| `accuracy`, `format`, `pointing` | the [RLVR graders](../online.md#rewards) | online |
 
 ## Common options
 

@@ -31,6 +31,9 @@ Each `rewards:` [term](rewards/README.md) becomes one TRL reward function named 
 |---|---|---|
 | `accuracy` | the last `\boxed{...}` equals `answer` | none |
 | `format` | the completion matches `pattern` | `pattern`, default `<think>.*?</think>\s*<answer>.*?</answer>` under `re.DOTALL` |
+| `pointing` | every point lands on `answer`'s target mask; the share that does otherwise | `coordinate_scale` (`1000.0`), `max_points` (`8`), `distance_scale` (`0.0`), `thinking` (`false`) |
+
+Pointing reads `(x, y)` or `[x, y]` pairs after the last `</think>`, both axes normalized to `[0, coordinate_scale]` (Qwen3-VL's 0–1000; absolute pixel coordinates are not read), and `answer` holds the target as the JSON text of a COCO uncompressed RLE (`{"size": [h, w], "counts": [...]}`; this arm keeps `answer` as a string, so store the JSON text, not a struct). No point, more than `max_points`, or a completion cut inside its reasoning scores 0 (an unclosed `<think>`, or no `</think>` under `thinking: true`, for a template that opens `<think>` in the prompt), so spraying or hedging earns nothing; a malformed or empty mask raises. A positive `distance_scale` credits a miss on the image `1 - d / distance_scale`, `d` its distance to the target over the mask's diagonal; a point off the image scores 0.
 
 Accuracy is strict: the answer keeps only its text after a GSM8K `####`, both sides drop `,` and `$`, braces match by depth, and an empty extraction never scores. The environments' grader is looser ([QA benchmarks](../async-grpo/environments/tasks/qa-benchmarks.md#reward)).
 

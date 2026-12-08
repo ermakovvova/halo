@@ -1,15 +1,23 @@
-"""The RLVR graders (strict ``\\boxed{}`` accuracy and a regex format check), their reward terms, and the reward
-sources the RLVR arm admits."""
+"""The RLVR graders (strict ``\\boxed{}`` accuracy, a regex format check and points scored against a target mask),
+their reward terms, and the reward sources the RLVR arm admits."""
 
+import json
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
+from halo.config_validation import require_bool, require_finite, require_int
 from halo.rewards.graders.matching import extract_last_boxed
+from halo.rewards.graders.regions import MaskRegion
 from halo.rewards.terms import JudgeTerm, RewardModelTerm, RewardTerm, WhiteCircleTerm, sources_of
 
 _DEFAULT_FORMAT_PATTERN = r"<think>.*?</think>\s*<answer>.*?</answer>"
+_NUMBER = r"-?(?:\d+(?:\.\d*)?|\.\d+)"
+_PAIR = rf"\s*({_NUMBER})\s*,\s*({_NUMBER})\s*"
+# A bracketed pair, ``(x, y)`` or ``[x, y]``; a four-number box and mismatched brackets do not match.
+_POINT = re.compile(rf"\({_PAIR}\)|\[{_PAIR}\]")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -42,6 +50,34 @@ class FormatTerm(RewardTerm):
             raise ValueError(f"format term {self.name!r}: invalid pattern {self.pattern!r}: {e}") from e
         # Not a field: a config cannot set it, and the term compares by its pattern.
         object.__setattr__(self, "compiled", compiled)
+
+
+@dataclass(frozen=True, kw_only=True)
+class PointingTerm(RewardTerm):
+    """The share of the completion's points on the row's target mask (``answer``, a COCO uncompressed RLE).
+    Points are ``(x, y)``, both axes normalized to ``[0, coordinate_scale]``; none, or more than ``max_points``,
+    scores 0. A positive ``distance_scale`` credits a miss ``1 - d / distance_scale``, ``d`` its distance to the target
+    over the diagonal. ``thinking`` marks a template that opens ``<think>`` in the prompt, so a completion without
+    ``</think>`` was cut inside its reasoning."""
+
+    source: ClassVar[str] = "pointing"
+
+    name: str = "pointing"
+    coordinate_scale: float = 1000.0
+    max_points: int = 8
+    distance_scale: float = 0.0
+    thinking: bool = False
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        require_finite(self.owner, gt=0, coordinate_scale=self.coordinate_scale)
+        require_int(self.owner, ge=1, max_points=self.max_points)
+        require_finite(self.owner, ge=0, distance_scale=self.distance_scale)
+        require_bool(self.owner, thinking=self.thinking)
+
+    @property
+    def reads_answer(self) -> bool:
+        return True
 
 
 def completion_text(completion: Any) -> str:
@@ -80,5 +116,52 @@ def _format_grader(term: FormatTerm):
     return grader
 
 
-RLVR_GRADERS = {AccuracyTerm: lambda term: accuracy_reward, FormatTerm: _format_grader}
-RLVR_REWARD_SOURCES = sources_of(AccuracyTerm, FormatTerm, JudgeTerm, RewardModelTerm, WhiteCircleTerm)
+def extract_points(text: str, *, thinking: bool = False) -> list[tuple[float, float]]:
+    """Every bracketed ``(x, y)`` pair after the last ``</think>``, so points the model only considered never score; a
+    completion cut inside its reasoning (a ``<think>`` never closed, or no ``</think>`` under ``thinking``) has none."""
+    _, closed, answer = text.rpartition("</think>")
+    if "<think>" in answer or (thinking and not closed):
+        return []
+    pairs = _POINT.findall(answer)
+    return [(float(px or bx), float(py or by)) for px, py, bx, by in pairs]
+
+
+def _point_score(term: PointingTerm, region: MaskRegion, x: float, y: float) -> float:
+    """A point off the image misses outright, near-miss credit included."""
+    if not (0 <= x <= term.coordinate_scale and 0 <= y <= term.coordinate_scale):
+        return 0.0
+    col = min(int(x / term.coordinate_scale * region.width), region.width - 1)
+    row = min(int(y / term.coordinate_scale * region.height), region.height - 1)
+    if region.contains(row, col):
+        return 1.0
+    if not term.distance_scale:
+        return 0.0
+    # Pixel centers sit at index + 0.5, so the point moves back half a pixel onto the index grid.
+    row_f = y / term.coordinate_scale * region.height - 0.5
+    col_f = x / term.coordinate_scale * region.width - 0.5
+    gap = region.distance(row_f, col_f) / math.hypot(region.height, region.width)
+    return max(0.0, 1.0 - gap / term.distance_scale)
+
+
+def _pointing_grader(term: PointingTerm):
+    def grader(completions: Sequence[Any], answer: Sequence[Any], **kwargs: Any) -> list[float]:
+        rewards = []
+        # A group's completions repeat one target, parsed once.
+        regions: dict[str, MaskRegion] = {}
+        for completion, target in zip(completions, answer, strict=True):
+            key = target if isinstance(target, str) else json.dumps(target, sort_keys=True, default=str)
+            if key not in regions:
+                regions[key] = MaskRegion.from_coco_rle(target)
+            region = regions[key]
+            points = extract_points(completion_text(completion), thinking=term.thinking)
+            if not points or len(points) > term.max_points:
+                rewards.append(0.0)
+                continue
+            rewards.append(sum(_point_score(term, region, x, y) for x, y in points) / len(points))
+        return rewards
+
+    return grader
+
+
+RLVR_GRADERS = {AccuracyTerm: lambda term: accuracy_reward, FormatTerm: _format_grader, PointingTerm: _pointing_grader}
+RLVR_REWARD_SOURCES = sources_of(AccuracyTerm, FormatTerm, PointingTerm, JudgeTerm, RewardModelTerm, WhiteCircleTerm)
