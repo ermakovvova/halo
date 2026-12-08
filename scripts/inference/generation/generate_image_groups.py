@@ -10,6 +10,7 @@ import json
 from halo.entrypoints.image_group_generation import run_image_group_generation
 from halo.log import configure_cli_logging
 from scripts.cli_arguments import add_openai_endpoint_args
+from scripts.inference.inference_arguments import DEFAULT_MAX_WORKERS
 
 
 def parse_args() -> argparse.Namespace:
@@ -25,7 +26,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num_generations", type=int, default=1, help="completions per row (default: 1)")
     parser.add_argument("--temperature", type=float, default=0.0, help="sampling temperature (default: 0.0)")
     parser.add_argument("--max_tokens", type=int, default=1024, help="completion cap (default: 1024)")
-    parser.add_argument("--max_workers", type=int, default=32, help="requests in flight (default: 32)")
+    parser.add_argument(
+        "--max_workers", type=int, default=DEFAULT_MAX_WORKERS, help="requests in flight (default: %(default)s)"
+    )
     parser.add_argument("--limit", type=int, default=0, help="first N rows only (default: all)")
     parser.add_argument(
         "--chat_template_kwargs",
