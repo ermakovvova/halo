@@ -1,21 +1,158 @@
-"""The gated chunk backward of fla's delta rule (``chunk_bwd_dqkwg`` with a per-token gate) in torch, registered as an
-fla backend for exactly the calls fla refuses to run on its Triton kernel: SM90 under a Triton in [3.4.0, 3.7.1), whose
-Hopper codegen corrupts the kernel's ``dk`` and ``dg`` (fla #640). fla's TileLang backend, where it accepts the call,
-runs first; anywhere else fla's Triton kernel runs."""
+"""fla's gated chunk backward (``chunk_bwd_dqkwg`` with a per-token gate) on SM90, which fla refuses under a Triton in
+[3.4.0, 3.7.1) (fla #640), as two fla backends for exactly the refused calls: fla's own Triton kernel for the calls
+Halo verified it on, and a torch implementation for the rest. fla's TileLang backend, where it accepts the call, runs
+before both; anywhere else fla's Triton kernel runs."""
+
+import functools
+import importlib.metadata
+import inspect
+import logging
+import types
 
 import torch
+import triton
 from fla.backends import BaseBackend, register
 from fla.ops.common import chunk_o as fla_chunk_o
 from fla.ops.common.backends.tilelang import CommonTileLangBackend
 
+from halo.log import warn_once
+
+logger = logging.getLogger(__name__)
+
 # Chunks per slice: bounds the fp32 transients (per value head, two [K, V] states and four [BT, K|V] tiles a chunk).
 _CHUNKS_PER_SLICE = 64
+# Triton and fla releases, and the key and value head width, at which fla's Triton kernel matches the fp32 recurrence
+# on SM90 at every autotune config, for the gated delta rule's call and Lightning Attention-2's, packed and unpacked.
+SM90_VERIFIED_TRITON = frozenset({"3.6.0"})
+SM90_VERIFIED_FLA = frozenset({"0.6.0"})
+# Prefix of the device names fla's kernel runs on: every H100 SKU is taken as the one verified.
+SM90_VERIFIED_DEVICE = "NVIDIA H100"
+SM90_VERIFIED_HEAD_DIM = 128
+# (query/key heads, value heads) of the verified calls, each its own compiled kernel, on one row (the packed
+# layout the padding-free collators emit, with int32 cu_seqlens): the delta rule's 16 key heads for Qwen3.5's 32, 48
+# and 64 value heads, Lightning Attention-2's 16 for 16.
+SM90_VERIFIED_DELTA_RULE_HEADS = frozenset({(16, 32), (16, 48), (16, 64)})
+SM90_VERIFIED_LIGHTNING_HEADS = frozenset({(16, 16)})
+
+# Call forms that went to the torch backward under verified releases, each named once per process.
+_warned_unverified_forms: set[str] = set()
 
 
-def uses_torch_gated_backward() -> bool:
+class _PastSm90Refusal(dict):
+    """Globals for a copy of an fla ``chunk_o`` function: its version flag reads as Triton >= 3.7.1, every other name
+    reads through to fla's module as it stands at the call."""
+
+    def __missing__(self, name: str):
+        return vars(fla_chunk_o)[name]
+
+
+def _past_sm90_refusal(function: types.FunctionType) -> types.FunctionType:
+    """A copy of fla's function that skips its #640 refusal, the only read of its version flag: fla's module and
+    every other caller keep the flag, from any thread."""
+    overlay = _PastSm90Refusal(TRITON_ABOVE_3_7_1=True, __builtins__=function.__globals__["__builtins__"])
+    copy = types.FunctionType(
+        function.__code__, overlay, function.__name__, function.__defaults__, function.__closure__
+    )
+    copy.__kwdefaults__ = function.__kwdefaults__
+    return copy
+
+
+# fla's Triton kernel launch, undecorated as fla's own backend dispatch calls it, without the refusal.
+chunk_bwd_dqkwg_triton = _past_sm90_refusal(inspect.unwrap(fla_chunk_o.chunk_bwd_dqkwg))
+
+
+def is_gated_backward_refused() -> bool:
     """Whether fla refuses its Triton kernel for a gated ``chunk_bwd_dqkwg`` in this process, read off the flags its own
     check reads: fla evaluates them once at import, on device 0."""
     return fla_chunk_o.IS_NVIDIA_HOPPER and fla_chunk_o.TRITON_ABOVE_3_4_0 and not fla_chunk_o.TRITON_ABOVE_3_7_1
+
+
+@functools.cache
+def _installed_fla_core() -> str | None:
+    """fla-core's installed release, or ``None`` for an install without its distribution metadata."""
+    try:
+        return importlib.metadata.version("fla-core")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+@functools.cache
+def _is_verified_device(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_name(device).startswith(SM90_VERIFIED_DEVICE)
+
+
+def is_release_verified() -> bool:
+    """Whether the installed Triton and fla-core are exactly releases in :data:`SM90_VERIFIED_TRITON` and
+    :data:`SM90_VERIFIED_FLA`: a local build of either is code Halo never ran. Says nothing of the device: pair it
+    with :func:`is_gated_backward_refused`."""
+    return triton.__version__ in SM90_VERIFIED_TRITON and _installed_fla_core() in SM90_VERIFIED_FLA
+
+
+def uses_torch_gated_backward() -> bool:
+    """Whether every refused gated call trains through the torch backward in this process: Halo has not verified the
+    installed releases."""
+    return is_gated_backward_refused() and not is_release_verified()
+
+
+def _find_refusal_reason(g, g_gamma) -> str | None:
+    """Why neither Halo backend takes the call, or ``None``: both take only the gated calls fla refuses."""
+    if g is None or g_gamma is not None:
+        return "Halo's backends cover the per-token gate only"
+    if not is_gated_backward_refused():
+        return "fla runs its Triton kernel on this device and Triton release"
+    return None
+
+
+def _find_unverified_form(
+    q,
+    k,
+    v,
+    do,
+    h,
+    dh,
+    w=None,
+    g=None,
+    dv=None,
+    scale=None,
+    state_v_first=False,
+    cu_seqlens=None,
+    chunk_size=64,
+    chunk_indices=None,
+    **unknown,
+) -> str | None:
+    """How the call differs from those Halo's GPU tests ran fla's kernel on, or ``None``: each argument, and whether it
+    is passed, is part of the compiled kernel's key. The delta rule passes ``w`` and ``dv`` with bf16 states (as does
+    any fla op sharing its call, which takes the same compiled kernel), Lightning Attention-2 neither with fp32
+    states; fla's kernel does not compile without a scale."""
+    if torch.are_deterministic_algorithms_enabled():
+        # fla's autotuner picks the kernel's config by timing, so two runs could pick different ones.
+        return "fla's kernel picks its config by timing, which deterministic algorithms rule out"
+    if not _is_verified_device(k.device):
+        return f"Halo verified fla's kernel on {SM90_VERIFIED_DEVICE} GPUs only"
+    if k.shape[-1] != SM90_VERIFIED_HEAD_DIM or v.shape[-1] != SM90_VERIFIED_HEAD_DIM:
+        return f"Halo verified fla's kernel on SM90 at head width {SM90_VERIFIED_HEAD_DIM} only"
+    delta_rule = w is not None
+    verified_heads = SM90_VERIFIED_DELTA_RULE_HEADS if delta_rule else SM90_VERIFIED_LIGHTNING_HEADS
+    heads = (k.shape[2], v.shape[2])
+    if k.shape[0] != 1 or heads not in verified_heads:
+        return f"Halo verified fla's kernel on SM90 on one row only, at (key, value) heads {sorted(verified_heads)}"
+    if any(x.dtype != torch.bfloat16 for x in (q, k, v, do, w, dv) if x is not None) or g.dtype != torch.float32:
+        return "Halo verified fla's kernel on SM90 on bf16 inputs and fp32 gates only"
+    if (
+        (dv is not None) != delta_rule
+        or dh.dtype != h.dtype
+        or h.dtype != (torch.bfloat16 if delta_rule else torch.float32)
+    ):
+        return "Halo verified fla's kernel on SM90 for the delta rule's call and Lightning Attention-2's only"
+    if state_v_first or chunk_size != 64:
+        return "Halo verified fla's kernel on SM90 at fla's default 64-token chunk and key-major states only"
+    if any(index is not None and index.dtype != torch.int32 for index in (cu_seqlens, chunk_indices)):
+        return "Halo verified fla's kernel on SM90 with int32 cu_seqlens and chunk indices only"
+    if scale is None:
+        return "fla's kernel needs the scale passed"
+    if unknown:
+        return f"Halo has not verified fla's kernel on SM90 with {sorted(unknown)} passed"
+    return None
 
 
 def _chunk_layout(
@@ -167,23 +304,57 @@ def _chunk_bwd_slice(flat, states, state_grads, rows, mask, group, scale, state_
     return result
 
 
-class TorchGatedBackwardBackend(BaseBackend):
-    """fla backend for ``chunk_bwd_dqkwg``: the torch implementation, after fla's TileLang backend in priority."""
+class VerifiedTritonGatedBackwardBackend(BaseBackend):
+    """fla backend for ``chunk_bwd_dqkwg``: fla's own Triton kernel for the refused calls Halo verified, after fla's
+    TileLang backend and before the torch one in priority."""
 
-    backend_type = "halo_torch"
+    backend_type = "halo_verified_triton"
     priority = CommonTileLangBackend.priority + 1
 
     def chunk_bwd_dqkwg_verifier(self, q, k, v, do, h, dh, w=None, g=None, g_gamma=None, **kwargs):
-        """Accepts the gated calls fla refuses, by fla's flags (device 0); a call with ``g_gamma`` too stays fla's."""
-        if g is None or g_gamma is not None:
-            return False, "the torch backward covers the per-token gate only"
-        if not uses_torch_gated_backward():
-            return False, "fla runs its Triton kernel on this device and Triton release"
+        """Accepts a refused gated call under verified releases in the form Halo's GPU tests ran."""
+        if (reason := _find_refusal_reason(g, g_gamma)) is not None:
+            return False, reason
+        if not is_release_verified():
+            return (
+                False,
+                f"Halo has not verified fla-core {_installed_fla_core() or '(no package metadata)'}'s kernel on SM90 under "
+                f"Triton {triton.__version__}",
+            )
+        if (form := _find_unverified_form(q, k, v, do, h, dh, w, g, **kwargs)) is not None:
+            return False, form
+        return True, None
+
+    chunk_bwd_dqkwg = staticmethod(chunk_bwd_dqkwg_triton)
+
+
+class TorchGatedBackwardBackend(BaseBackend):
+    """fla backend for ``chunk_bwd_dqkwg``: the torch implementation, after fla's TileLang backend and Halo's verified
+    Triton one in priority."""
+
+    backend_type = "halo_torch"
+    priority = VerifiedTritonGatedBackwardBackend.priority + 1
+
+    def chunk_bwd_dqkwg_verifier(self, q, k, v, do, h, dh, w=None, g=None, g_gamma=None, **kwargs):
+        """Accepts the gated calls fla refuses, by fla's flags (device 0); a call with ``g_gamma`` too stays fla's. Under
+        verified releases each form fla's kernel was not verified on is named once per process, on every rank, since the
+        load-time warning covers only unverified releases."""
+        if (reason := _find_refusal_reason(g, g_gamma)) is not None:
+            return False, reason
+        if is_release_verified() and (form := _find_unverified_form(q, k, v, do, h, dh, w, g, **kwargs)) is not None:
+            warn_once(
+                logger,
+                _warned_unverified_forms,
+                form,
+                "fla's gated chunk backward runs in torch in this process, slower than fla's kernel, for this call: %s.",
+                form,
+            )
         return True, None
 
     chunk_bwd_dqkwg = staticmethod(chunk_bwd_dqkwg_torch)
 
 
-def register_torch_gated_backward() -> None:
+def register_gated_backward_backends() -> None:
     """Idempotent: fla's ``common`` registry keys a backend by its type."""
+    register("common")(VerifiedTritonGatedBackwardBackend)
     register("common")(TorchGatedBackwardBackend)

@@ -1,10 +1,13 @@
-"""The torch gated chunk backward Halo registers with fla for the calls fla refuses on SM90 under Triton 3.4.0 to 3.7.0:
-when fla selects it, that its dispatch reaches it instead of the refusing kernel, and that its gradients are those of
-the chunk forward and of the token-by-token gated delta rule."""
+"""fla's gated chunk backward on SM90 under Triton 3.4.0 to 3.7.0: fla's refusal lifted under a release Halo verified,
+and the torch backward Halo registers for the calls fla still refuses: when fla selects it, that its dispatch reaches it
+instead of the refusing kernel, and that its gradients are those of the chunk forward and of the token-by-token gated
+delta rule."""
 
+import importlib.metadata
 import inspect
 import logging
 import math
+import tomllib
 import types
 
 import pytest
@@ -18,12 +21,18 @@ from fla.ops.common.backends.tilelang import CommonTileLangBackend
 from halo.kernels import gated_delta_backward
 from halo.kernels.fla_launch import apply_fla_launch_options
 from halo.kernels.gated_delta_backward import (
+    SM90_VERIFIED_FLA,
+    SM90_VERIFIED_HEAD_DIM,
+    SM90_VERIFIED_TRITON,
     TorchGatedBackwardBackend,
+    VerifiedTritonGatedBackwardBackend,
     chunk_bwd_dqkwg_torch,
+    is_gated_backward_refused,
     uses_torch_gated_backward,
 )
 from halo.model_loading import finalization
 from halo.models.attention.layout import declares_linear_layer_groups
+from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import (
     TINY_BAILING_LING3_MLA_FAMILY,
     TINY_BAILING_RING_FAMILY,
@@ -33,6 +42,16 @@ from tests.common.tiny_models import (
 
 # fla's own flags for its #640 check, as on an H100 under the images' Triton 3.6.
 HOPPER_TRITON_3_6 = {"IS_NVIDIA_HOPPER": True, "TRITON_ABOVE_3_4_0": True, "TRITON_ABOVE_3_7_1": False}
+VERIFIED = next(iter(SM90_VERIFIED_TRITON))
+UNVERIFIED = "3.5.0"
+HEAD_SCALE = SM90_VERIFIED_HEAD_DIM**-0.5
+
+
+def _set_triton(monkeypatch, version: str, verified_device: bool = True) -> None:
+    """Triton at ``version``, fla at a verified release, and every device the verified GPU or none."""
+    monkeypatch.setattr(gated_delta_backward.triton, "__version__", version)
+    monkeypatch.setattr(gated_delta_backward, "_installed_fla_core", lambda: next(iter(SM90_VERIFIED_FLA)))
+    monkeypatch.setattr(gated_delta_backward, "_is_verified_device", lambda device: verified_device)
 
 
 def _set_fla_flags(monkeypatch, **flags) -> None:
@@ -53,7 +72,13 @@ def test_follows_flas_own_check(monkeypatch, hopper, above_3_4_0, above_3_7_1, r
     _set_fla_flags(
         monkeypatch, IS_NVIDIA_HOPPER=hopper, TRITON_ABOVE_3_4_0=above_3_4_0, TRITON_ABOVE_3_7_1=above_3_7_1
     )
+    assert is_gated_backward_refused() is refused
+    _set_triton(monkeypatch, UNVERIFIED)
     assert uses_torch_gated_backward() is refused
+    _set_triton(monkeypatch, f"{VERIFIED}+git0123abc")
+    assert uses_torch_gated_backward() is refused
+    _set_triton(monkeypatch, VERIFIED)
+    assert uses_torch_gated_backward() is False
 
 
 def _reference_grads(inputs: dict, chunk_size: int, scale: float, state_v_first: bool, segments) -> dict:
@@ -198,6 +223,7 @@ def _dispatch_call() -> dict:
 
 
 def test_fla_dispatch_runs_the_torch_backward_where_its_kernel_refuses(monkeypatch):
+    _set_triton(monkeypatch, UNVERIFIED)
     apply_fla_launch_options()
     apply_fla_launch_options()
     assert isinstance(_registry_backends()["halo_torch"], TorchGatedBackwardBackend)
@@ -223,16 +249,206 @@ def test_fla_dispatch_runs_the_torch_backward_where_its_kernel_refuses(monkeypat
 )
 def test_the_verifier_takes_only_gated_calls_fla_refuses(monkeypatch, flags, drop, extra, accepted):
     _set_fla_flags(monkeypatch, **flags)
+    _set_triton(monkeypatch, UNVERIFIED)
     call = {name: value for name, value in _dispatch_call().items() if name not in drop} | extra
     verdict, reason = TorchGatedBackwardBackend().chunk_bwd_dqkwg_verifier(**call)
     assert verdict is accepted and (reason is None) is accepted
 
 
-def test_fla_tries_its_tilelang_backend_first():
+def _meta(dtype, width=SM90_VERIFIED_HEAD_DIM, heads=16, batch=1) -> torch.Tensor:
+    return torch.empty(batch, 64, heads, width, dtype=dtype, device="meta")
+
+
+def _wide_call(**changes) -> dict:
+    """The delta rule's call in a form Halo verified, on the meta device, since verifiers read shapes and dtypes only:
+    16 key heads for 32 value heads at width 128, bf16 inputs and states, fp32 gates, the scale passed."""
+    call = {name: _meta(torch.bfloat16) for name in ("q", "k")}
+    call |= {name: _meta(torch.bfloat16, heads=32) for name in ("v", "do", "w", "dv", "h", "dh")}
+    call["g"] = torch.empty(1, 64, 32, device="meta")
+    return call | {"scale": HEAD_SCALE} | changes
+
+
+def _lightning_call(**changes) -> dict:
+    """Changes to the delta rule's call that make it Lightning Attention-2's in a form Halo verified: 16 value heads, no
+    ``w`` or ``dv``, fp32 states."""
+    heads = {name: _meta(torch.bfloat16) for name in ("v", "do")}
+    states = {name: _meta(torch.float32) for name in ("h", "dh")}
+    return {"w": None, "dv": None, "g": torch.empty(1, 64, 16, device="meta")} | heads | states | changes
+
+
+def _case(changes, accepted, case_id, flags=HOPPER_TRITON_3_6, version=VERIFIED):
+    return pytest.param(flags, version, changes, accepted, id=case_id)
+
+
+@pytest.mark.parametrize(
+    ("flags", "version", "changes", "accepted"),
+    [
+        _case({}, True, "verified"),
+        _case({}, False, "verified_local_build", version=f"{VERIFIED}+git0123abc"),
+        _case({}, False, "triton_3_5", version=UNVERIFIED),
+        _case({}, False, "triton_3_7_0", version="3.7.0"),
+        _case(_lightning_call(), True, "lightning"),
+        _case({"v": _meta(torch.bfloat16, heads=64)}, True, "value_heads_64"),
+        _case({"cu_seqlens": torch.empty(3, dtype=torch.int32, device="meta")}, True, "int32_cu_seqlens"),
+        _case(_lightning_call(v=_meta(torch.bfloat16, heads=32)), False, "lightning_value_heads_32"),
+        _case({"v": _meta(torch.bfloat16, heads=16)}, False, "delta_rule_value_heads_16"),
+        _case({"v": _meta(torch.bfloat16, heads=40)}, False, "value_heads_40"),
+        _case({"k": _meta(torch.bfloat16, batch=2), "v": _meta(torch.bfloat16, batch=2)}, False, "batch_2"),
+        _case({"k": _meta(torch.bfloat16, 64)}, False, "other_width"),
+        _case({"cu_seqlens": torch.empty(3, dtype=torch.int64, device="meta")}, False, "int64_cu_seqlens"),
+        _case({"g": torch.empty(1, 64, 32, dtype=torch.bfloat16, device="meta")}, False, "bf16_gates"),
+        _case(_lightning_call(dv=_meta(torch.bfloat16, heads=16)), False, "dv_without_w"),
+        _case({"dv": None}, False, "delta_rule_without_dv"),
+        _case({"q": _meta(torch.float32)}, False, "fp32_inputs"),
+        _case({"dh": _meta(torch.float32)}, False, "mixed_states"),
+        _case({"h": _meta(torch.float32), "dh": _meta(torch.float32)}, False, "delta_rule_fp32_states"),
+        _case({"state_v_first": True}, False, "value_major_states"),
+        _case({"chunk_size": 32}, False, "other_chunk"),
+        _case({"scale": None}, False, "no_scale"),
+        _case({"chunk_indices": None}, True, "chunk_indices"),
+        _case({"new_fla_flag": True}, False, "unknown_argument"),
+        _case({"chunk_indices": torch.empty(4, 2, dtype=torch.int64, device="meta")}, False, "int64_chunk_indices"),
+        _case({"verified_device": False}, False, "other_gpu"),
+        _case({"deterministic": True}, False, "deterministic_algorithms"),
+        _case({}, False, "not_refused", flags={**HOPPER_TRITON_3_6, "TRITON_ABOVE_3_7_1": True}),
+        _case({}, False, "not_hopper", flags={**HOPPER_TRITON_3_6, "IS_NVIDIA_HOPPER": False}),
+    ],
+)
+def test_flas_kernel_takes_only_refused_calls_halo_verified(monkeypatch, flags, version, changes, accepted):
+    _set_fla_flags(monkeypatch, **flags)
+    _set_triton(monkeypatch, version, verified_device=changes.pop("verified_device", True))
+    deterministic = changes.pop("deterministic", False)
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: deterministic)
+    verdict, reason = VerifiedTritonGatedBackwardBackend().chunk_bwd_dqkwg_verifier(**_wide_call(**changes))
+    assert verdict is accepted and (reason is None) is accepted
+
+
+@pytest.mark.parametrize(
+    ("device", "name", "verified"),
+    [
+        ("cuda", "NVIDIA H100 80GB HBM3", True),
+        ("cuda", "NVIDIA H100 PCIe", True),
+        ("cuda", "NVIDIA H200", False),
+        ("cuda", "NVIDIA H20", False),
+        ("meta", "NVIDIA H100 80GB HBM3", False),
+    ],
+)
+def test_flas_kernel_runs_on_the_gpu_halo_verified_only(monkeypatch, device, name, verified):
+    monkeypatch.setattr(gated_delta_backward.torch.cuda, "get_device_name", lambda device: name)
+    assert gated_delta_backward._is_verified_device.__wrapped__(torch.device(device)) is verified
+
+
+def test_flas_kernel_waits_for_a_verified_fla_release(monkeypatch):
+    _set_fla_flags(monkeypatch, **HOPPER_TRITON_3_6)
+    _set_triton(monkeypatch, VERIFIED)
+    monkeypatch.setattr(gated_delta_backward, "_installed_fla_core", lambda: "0.6.1")
+    verdict, reason = VerifiedTritonGatedBackwardBackend().chunk_bwd_dqkwg_verifier(**_wide_call())
+    assert verdict is False and "0.6.1" in reason
+    assert uses_torch_gated_backward()
+
+
+def test_an_fla_install_without_its_metadata_is_unverified(monkeypatch):
+    """A source install carries no fla-core distribution: the load still works, on the torch backward."""
+
+    def missing(name):
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    _set_fla_flags(monkeypatch, **HOPPER_TRITON_3_6)
+    monkeypatch.setattr(gated_delta_backward.triton, "__version__", VERIFIED)
+    monkeypatch.setattr(gated_delta_backward.importlib.metadata, "version", missing)
+    gated_delta_backward._installed_fla_core.cache_clear()
+    try:
+        assert gated_delta_backward._installed_fla_core() is None
+        assert uses_torch_gated_backward()
+    finally:
+        gated_delta_backward._installed_fla_core.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("changes", "named"),
+    [
+        ({}, None),
+        ({"k": _meta(torch.bfloat16, 64), "v": _meta(torch.bfloat16, 64)}, f"head width {SM90_VERIFIED_HEAD_DIM}"),
+        ({"k": _meta(torch.bfloat16, batch=2), "v": _meta(torch.bfloat16, batch=2)}, "on one row only"),
+    ],
+    ids=["verified_form", "other_width", "batch_2"],
+)
+def test_the_torch_backward_names_a_form_halo_did_not_verify_once(monkeypatch, caplog, changes, named):
+    """Under verified releases the load says nothing, so the torch backend names the call's form itself."""
+    _set_fla_flags(monkeypatch, **HOPPER_TRITON_3_6)
+    _set_triton(monkeypatch, VERIFIED)
+    monkeypatch.setattr(gated_delta_backward, "_warned_unverified_forms", set())
+    with caplog.at_level(logging.WARNING, logger=gated_delta_backward.__name__):
+        for _ in range(2):
+            assert TorchGatedBackwardBackend().chunk_bwd_dqkwg_verifier(**_wide_call(**changes)) == (True, None)
+    warned = [record.getMessage() for record in caplog.records if record.name == gated_delta_backward.__name__]
+    assert len(warned) == (0 if named is None else 1)
+    if named is not None:
+        assert "runs in torch" in warned[0] and named in warned[0] and "('" not in warned[0]
+
+
+class _RecordedLaunch:
+    """Stands in for a Triton kernel: ``kernel[grid](...)`` records the grid and launches nothing."""
+
+    def __init__(self, launches: list) -> None:
+        self.launches = launches
+
+    def __getitem__(self, grid):
+        return lambda **kwargs: self.launches.append(grid)
+
+
+def test_flas_kernel_runs_past_its_refusal_while_fla_keeps_it(monkeypatch):
+    """The verified backend's copy of fla's function reaches fla's kernel as it stands at the call, past the #640
+    refusal, and fla's own function, which every other caller reaches, still raises it."""
+    _set_fla_flags(monkeypatch, **HOPPER_TRITON_3_6)
+    launches = []
+    monkeypatch.setattr(chunk_o, "check_shared_mem", lambda *args: True)
+    monkeypatch.setattr(chunk_o, "chunk_bwd_kernel_dqkwg", _RecordedLaunch(launches))
+    call = _dispatch_call()
+    VerifiedTritonGatedBackwardBackend.chunk_bwd_dqkwg(**call)
+    assert len(launches) == 1
+    with pytest.raises(RuntimeError, match="#640"):
+        inspect.unwrap(chunk_o.chunk_bwd_dqkwg)(**call)
+    assert len(launches) == 1 and chunk_o.TRITON_ABOVE_3_7_1 is False
+
+
+def test_the_refusal_is_the_only_read_of_flas_version_flag():
+    """Halo's copy reads the flag as Triton >= 3.7.1 throughout: a second read would pick a path never verified."""
+    assert inspect.getsource(inspect.unwrap(chunk_o.chunk_bwd_dqkwg)).count("TRITON_ABOVE_3_7_1") == 1
+
+
+@pytest.mark.parametrize(("package", "verified"), [("triton", SM90_VERIFIED_TRITON), ("fla-core", SM90_VERIFIED_FLA)])
+def test_the_images_releases_are_verified(package, verified):
+    """The images install uv.lock's releases: a lock that moves one off its verified set sends SM90 back to torch."""
+    if chunk_o.TRITON_ABOVE_3_7_1:
+        pytest.skip("fla runs its own kernel on SM90 under this Triton, so neither Halo backend takes a call")
+    packages = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))["package"]
+    (pinned,) = [entry["version"] for entry in packages if entry["name"] == package]
+    assert pinned in verified
+
+
+def test_the_installed_releases_are_verified():
+    """What the image ships, not only what the lock pins: a local build of a pinned release is unverified."""
+    if chunk_o.TRITON_ABOVE_3_7_1:
+        pytest.skip("fla runs its own kernel on SM90 under this Triton, so neither Halo backend takes a call")
+    gated_delta_backward._installed_fla_core.cache_clear()
+    assert triton.__version__ in SM90_VERIFIED_TRITON
+    assert gated_delta_backward._installed_fla_core() in SM90_VERIFIED_FLA
+
+
+def test_fla_tries_tilelang_then_its_verified_kernel_then_torch():
     apply_fla_launch_options()
     order = [backend.backend_type for backend in fla_backends._get_operation_registry("common")._get_sorted_backends()]
-    assert TorchGatedBackwardBackend.priority > CommonTileLangBackend.priority
-    assert order.index(CommonTileLangBackend.backend_type) < order.index("halo_torch")
+    expected = [CommonTileLangBackend.backend_type, "halo_verified_triton", "halo_torch"]
+    assert [order.index(backend) for backend in expected] == sorted(order.index(backend) for backend in expected)
+    backends = fla_backends._get_operation_registry("common")._get_sorted_backends()
+    takers = [
+        backend.backend_type
+        for backend in backends
+        if backend.get_implementation("chunk_bwd_dqkwg") is not None
+        and (backend.backend_type in expected or backend.is_available())
+    ]
+    assert sorted(takers) == sorted(expected), "another fla backend on this host competes for the gated chunk backward"
 
 
 def _gated_delta_model() -> torch.nn.Module:
@@ -250,6 +466,7 @@ def _gated_delta_model() -> torch.nn.Module:
 )
 def test_load_names_the_torch_backward_once_per_run_on_rank_0(monkeypatch, caplog, refused, gated_delta, main, warns):
     monkeypatch.setattr(finalization, "is_global_main_process", lambda: main)
+    monkeypatch.setattr(finalization, "is_gated_backward_refused", lambda: refused)
     monkeypatch.setattr(finalization, "uses_torch_gated_backward", lambda: refused)
     monkeypatch.setattr(finalization, "_warned_torch_gated_backward", set())
     monkeypatch.setattr(fla_backends, "_DISPATCH_DISABLED", False)
@@ -264,9 +481,12 @@ def test_load_names_the_torch_backward_once_per_run_on_rank_0(monkeypatch, caplo
         assert "runs that kernel in torch" in warned[0] and "FLA_DISABLE_BACKEND_DISPATCH" not in warned[0]
 
 
-def test_load_says_the_backward_will_raise_when_flas_dispatch_is_disabled(monkeypatch, caplog):
+@pytest.mark.parametrize("verified", [False, True], ids=["unverified_triton", "verified_triton"])
+def test_load_says_the_backward_will_raise_when_flas_dispatch_is_disabled(monkeypatch, caplog, verified):
+    """Disabled dispatch skips the verified backend too, so a verified Triton raises as well."""
     monkeypatch.setattr(finalization, "is_global_main_process", lambda: True)
-    monkeypatch.setattr(finalization, "uses_torch_gated_backward", lambda: True)
+    monkeypatch.setattr(finalization, "is_gated_backward_refused", lambda: True)
+    monkeypatch.setattr(finalization, "uses_torch_gated_backward", lambda: not verified)
     monkeypatch.setattr(finalization, "_warned_torch_gated_backward", set())
     monkeypatch.setattr(fla_backends, "_DISPATCH_DISABLED", True)
     with caplog.at_level(logging.WARNING, logger=finalization.__name__):
@@ -298,6 +518,7 @@ def test_load_names_the_torch_backward_for_rings_lightning_attention(
     monkeypatch.setattr(finalization, "_warned_torch_gated_backward", set())
     monkeypatch.setattr(fla_backends, "_DISPATCH_DISABLED", False)
     _set_fla_flags(monkeypatch, **{**HOPPER_TRITON_3_6, "IS_NVIDIA_HOPPER": hopper})
+    _set_triton(monkeypatch, UNVERIFIED)
     with caplog.at_level(logging.WARNING, logger=finalization.__name__):
         finalization._warn_on_torch_gated_backward(model)
         finalization._warn_on_torch_gated_backward(model)

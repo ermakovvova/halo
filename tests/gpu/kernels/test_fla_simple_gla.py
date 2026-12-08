@@ -1,18 +1,27 @@
 #!/usr/bin/env python
 """FLA's Lightning Attention-2 ops, the two modes of Ring's linear attention, are exact and repeatable on the real Triton
-kernels against the naive recurrence per document: ``chunk`` on one document as Ring calls it and on a packed row, and
-``fused_recurrent``, which Ring takes at or under 64 tokens.
-
-Nothing else holds these ops to a reference. The state crossing documents with ``cu_seqlens`` dropped must miss the
-reference far past the bar, or the packed comparison shows nothing about the boundaries.
+kernels against the naive recurrence per document: ``chunk`` on one document and on a packed row, ``fused_recurrent``
+at or under 64 tokens, and, where fla refuses its chunk backward on SM90, each autotune config of the kernel Halo runs
+for it. Dropping ``cu_seqlens`` must miss the reference far past the bar, or the packed comparison shows nothing.
 """
 
 import os
 
 import torch
+import triton
 from fla.ops.simple_gla import chunk_simple_gla, fused_recurrent_simple_gla
 from fla.ops.simple_gla.naive import naive_recurrent_simple_gla
 
+from halo.kernels import gated_delta_backward
+from halo.kernels.fla_launch import apply_fla_launch_options
+from halo.kernels.gated_delta_backward import (
+    SM90_VERIFIED_LIGHTNING_HEADS,
+    TorchGatedBackwardBackend,
+    VerifiedTritonGatedBackwardBackend,
+    is_gated_backward_refused,
+    uses_torch_gated_backward,
+)
+from tests.common.fla_gated_backward import calls_to, pinned_dqkwg_configs
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import cos_sim, fro_rel_err, max_abs_rel_err
 from tests.common.rank_log import log
@@ -22,7 +31,7 @@ SEED = 1234
 HEADS, HEAD_DIM = 16, 128
 SLOPE_RATIO = 2**-0.5
 # One packed row of four documents, the layout the padding-free collators emit; the same tokens as one document.
-CU_SEQLENS = (0, 896, 2048, 3584, 4096)
+CU_SEQLENS = (0, 900, 2047, 3583, 4096)
 ONE_DOCUMENT = (0, 4096)
 # The longest row Ring runs on ``fused_recurrent``.
 SHORT_ROW = (0, 64)
@@ -59,6 +68,7 @@ def _fresh(leaves, dtype=None) -> dict[str, torch.Tensor]:
 
 
 def _run(leaves, cu_seqlens: tuple[int, ...] | None, op=chunk_simple_gla) -> dict[str, torch.Tensor]:
+    """The op on ``leaves`` as one row, with ``cu_seqlens`` in int32 as the padding-free collators pass them."""
     inputs = _fresh(leaves)
     device = leaves["q"].device
     o, _ = op(
@@ -66,7 +76,7 @@ def _run(leaves, cu_seqlens: tuple[int, ...] | None, op=chunk_simple_gla) -> dic
         inputs["k"],
         inputs["v"],
         g=inputs["g"],
-        cu_seqlens=None if cu_seqlens is None else torch.tensor(cu_seqlens, device=device, dtype=torch.long),
+        cu_seqlens=None if cu_seqlens is None else torch.tensor(cu_seqlens, device=device, dtype=torch.int32),
     )
     (o.float() * leaves["do"]).sum().backward()
     return {"o": o.detach(), **{f"d{name}": inputs[name].grad for name in OP_INPUTS}}
@@ -111,12 +121,34 @@ def _check_dropped_boundaries_miss(leaves, reference) -> None:
     )
 
 
+def _check_every_backward_config(leaves, reference, one_document) -> None:
+    """The packed row, with the int32 ``cu_seqlens`` the collators pass, and the one document Ring passes without
+    them, with each autotune config of fla's gated chunk backward pinned in turn, through Halo's verified backend and
+    never the torch one, at the heads Halo verified."""
+    with (
+        calls_to(VerifiedTritonGatedBackwardBackend) as kernel_calls,
+        calls_to(TorchGatedBackwardBackend) as torch_calls,
+        pinned_dqkwg_configs() as (configs, pin),
+    ):
+        for config in configs:
+            log(f"  num_warps={config.num_warps} num_stages={config.num_stages}")
+            pin(config)
+            _check_exact_and_repeatable(leaves, reference, CU_SEQLENS)
+            _check_exact_and_repeatable(leaves, one_document, None)
+    assert not torch_calls, "the gated chunk backward ran on the torch backend"
+    assert set(kernel_calls) == {(1, HEADS, HEADS)}, f"Halo's verified backend ran {set(kernel_calls)}"
+    assert {(HEADS, HEADS)} == SM90_VERIFIED_LIGHTNING_HEADS, "a verified head count went unchecked"
+
+
 @gpu_test_main(exact_world_size=1, partial_state=False, prefix="fla_simple_gla")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     # An empty cache, as on a node's first run. Triton reads it at first launch.
     os.environ["TRITON_CACHE_DIR"] = os.path.join(ctx.cache_dir, "triton")
+    # fla's TileLang backend, where installed, would take the gated backward ahead of the kernel under test.
+    os.environ["FLA_TILELANG"] = "0"
     torch.cuda.set_device(ctx.device)
+    apply_fla_launch_options()
     leaves = _inputs(ctx.device)
     packed_reference = _reference(leaves, CU_SEQLENS)
     log("\n--- packed row ---")
@@ -138,6 +170,17 @@ def run(ctx) -> dict:
         "fused_recurrent_exact_and_repeatable",
         lambda: _check_exact_and_repeatable(short, _reference(short, SHORT_ROW), None, fused_recurrent_simple_gla),
     )
+    if (
+        is_gated_backward_refused()
+        and not uses_torch_gated_backward()
+        and gated_delta_backward._is_verified_device(torch.device(ctx.device))
+    ):
+        log(f"\n--- SM90 under Triton {triton.__version__}: packed row, every chunk backward config ---")
+        record_check(
+            checks,
+            "every_backward_config_exact",
+            lambda: _check_every_backward_config(leaves, packed_reference, _reference(leaves, ONE_DOCUMENT)),
+        )
     log("\n--- boundaries dropped ---")
     record_check(checks, "dropped_boundaries_miss", lambda: _check_dropped_boundaries_miss(leaves, packed_reference))
     return {"checks": checks}
