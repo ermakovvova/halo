@@ -3,14 +3,22 @@
 into a target mask. A hull built clockwise, or a dilation measured from the wrong place, would mark the wrong pixels as
 the target and train the policy toward them with no error."""
 
+import io
 import json
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from halo.rewards.graders.regions import MaskRegion
+from halo.rewards.graders.verifiable import RLVR_GRADERS, PointingTerm
 from scripts.before_training.pointing_rows import INSTRUCTION, build_pointing_row, task_of
-from scripts.before_training.prepare_robopoint_regions import answer_points, convex_hull, dilated_hull_mask
+from scripts.before_training.prepare_robopoint_regions import (
+    answer_points,
+    build_row,
+    convex_hull,
+    dilated_hull_mask,
+)
 
 QUESTION = (
     "<image>\nLocate several spots in the vacant area next to the marked item. Your answer should be formatted as a "
@@ -62,6 +70,20 @@ def test_collinear_points_dilate_into_a_band():
 
 def test_answer_points_read_robopoints_tuples():
     assert answer_points("[(0.461, 0.527), (0.498, 0.521)]") == [(0.461, 0.527), (0.498, 0.521)]
+
+
+def test_the_sft_answer_scores_full_on_its_own_row():
+    """The reference answer, cut to two points and put on 0-1000, lands inside the target the same points built."""
+    png = io.BytesIO()
+    Image.new("RGB", (200, 100)).save(png, format="PNG")
+    answer = "[(0.20, 0.30), (0.60, 0.30), (0.40, 0.70), (0.25, 0.65)]"
+    item = {"id": "region_ref/7_left", "conversations": [{"value": QUESTION}, {"value": answer}]}
+    row, sft = build_row(item, png.getvalue(), radius=0.03, reference_points=2)
+    assert sft["prompt"][0] == row["prompt"][0] and sft["answer"] == row["answer"]
+    (reply,) = [part["text"] for part in sft["prompt"][1]["content"]]
+    assert sft["prompt"][1]["role"] == "assistant" and reply == "<answer>[(200, 300), (600, 300)]</answer>"
+    grade = RLVR_GRADERS[PointingTerm](PointingTerm(answer_tag="answer"))
+    assert grade(completions=[reply], answer=[row["answer"]]) == [1.0]
 
 
 if __name__ == "__main__":

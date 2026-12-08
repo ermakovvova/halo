@@ -45,6 +45,8 @@ A multimodal checkpoint with image data runs as an image run, resolved as for SM
 - Refused: CP, PP, a prefix LM (PaliGemma, whose `token_type_ids` of 0 mark the bidirectional prefix: the collator fills the completion with 0, so each completion token would see its own target), the template columns (`tools_field`, `reasoning_effort_field`), a preprocessed `pixel_values` column, which the map would skip, and a backbone whose forward takes no `pixel_values` under `use_chunked_grpo_logprobs`.
 - The run-start [reference](#reference-model) keys each row on a hash of its images too, so two groups with the same tokens and other images never share a score.
 
+Shipped config: `examples/grpo/offline/qwen3_5/offline-grpo-qwen3.5-2b-robopoint-regions.yaml`.
+
 ## Configuration
 
 ```yaml

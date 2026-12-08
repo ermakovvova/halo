@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """Write RoboPoint's free-space questions (``region_ref``) as ``pointing`` train and test rows, each target the convex
-hull of the answer's points dilated by ``--radius``, its images streamed from the start of the release's archive.
+hull of the answer's points dilated by ``--radius``, its images streamed from the start of the release's archive, and
+the train rows again as SFT conversations answering with the first ``--reference_points`` of those points.
 
     halo run prepare-robopoint-regions --output_dir data/robopoint-regions --train_size 5000 --test_size 200
 """
@@ -20,7 +21,12 @@ from huggingface_hub import hf_hub_download, hf_hub_url
 from PIL import Image as PILImage
 
 from halo.log import configure_cli_logging
-from scripts.before_training.pointing_rows import build_pointing_row, save_pointing_rows, task_of
+from scripts.before_training.pointing_rows import (
+    build_pointing_row,
+    build_sft_row,
+    save_pointing_rows,
+    task_of,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -77,19 +83,23 @@ def answer_points(answer: str) -> list[tuple[float, float]]:
     return [(float(x), float(y)) for x, y in _POINT.findall(answer)]
 
 
-def build_row(item: dict, image: bytes, radius: float) -> dict:
+def build_row(item: dict, image: bytes, radius: float, reference_points: int) -> tuple[dict, dict]:
+    """The pointing row and its SFT conversation."""
     with PILImage.open(io.BytesIO(image)) as opened:
         width, height = opened.size
-    points = [(x * width, y * height) for x, y in answer_points(item["conversations"][1]["value"])]
+    normalized = answer_points(item["conversations"][1]["value"])
+    points = [(x * width, y * height) for x, y in normalized]
     mask = dilated_hull_mask(points, height, width, radius * float(np.hypot(height, width)))
-    return build_pointing_row(
-        item["id"], item["id"].rsplit("_", 1)[-1], item["conversations"][0]["value"], image, mask
-    )
+    category = item["id"].rsplit("_", 1)[-1]
+    row = build_pointing_row(item["id"], category, item["conversations"][0]["value"], image, mask)
+    return row, build_sft_row(row, normalized[:reference_points])
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--output_dir", required=True, type=Path, help="directory for train.parquet and test.parquet")
+    parser.add_argument(
+        "--output_dir", required=True, type=Path, help="directory for train.parquet, test.parquet and sft.parquet"
+    )
     parser.add_argument("--train_size", type=int, default=5000, help="train questions (default: 5000)")
     parser.add_argument(
         "--test_size",
@@ -104,6 +114,12 @@ def main() -> None:
         default=100,
         help="most answer points a question keeps; the pointing term's max_points must reach it (default: 100)",
     )
+    parser.add_argument(
+        "--reference_points",
+        type=int,
+        default=8,
+        help="points in each SFT answer; the pointing term scores more than its max_points as 0 (default: 8)",
+    )
     parser.add_argument("--radius", type=float, default=0.03, help="hull dilation over the diagonal (default: 0.03)")
     parser.add_argument("--revision", default=REVISION, help=f"dataset revision (default: {REVISION[:12]})")
     args = parser.parse_args()
@@ -111,6 +127,8 @@ def main() -> None:
         parser.error("--train_size and --test_size must be at least 1")
     if not 1 <= args.min_points <= args.max_points:
         parser.error("--min_points must be at least 1 and at most --max_points")
+    if args.reference_points < 1:
+        parser.error("--reference_points must be at least 1")
     if args.radius <= 0:
         parser.error("--radius must be positive: a hull of collinear points has no interior, only its dilation")
     configure_cli_logging()
@@ -130,8 +148,8 @@ def main() -> None:
                 raise ValueError(f"row {item['id']}: {error}") from error
             by_image[item["image"]].append(item)
 
-    test: list[dict] = []
-    train: list[dict] = []
+    test: list[tuple[dict, dict]] = []
+    train: list[tuple[dict, dict]] = []
     url = hf_hub_url(DATASET, IMAGES, repo_type="dataset", revision=args.revision)
     try:
         # No token: the public archive redirects to a CDN, and urllib would forward an Authorization header there.
@@ -143,7 +161,7 @@ def main() -> None:
                 image = archive.extractfile(member).read()
                 # Every question of one image goes to one split, so the test images are ones training never saw.
                 split = test if len(test) < args.test_size else train
-                split.extend(build_row(item, image, args.radius) for item in items)
+                split.extend(build_row(item, image, args.radius, args.reference_points) for item in items)
                 if len(train) >= args.train_size:
                     break
     except (tarfile.ReadError, EOFError) as error:
@@ -156,9 +174,10 @@ def main() -> None:
         raise RuntimeError(
             f"the archive part ran out at {len(train)} train questions; lower --train_size or --test_size"
         )
-    save_pointing_rows(test, args.output_dir / "test.parquet")
-    save_pointing_rows(train[: args.train_size], args.output_dir / "train.parquet")
-    logger.info(f"{args.train_size} train and {len(test)} test questions written to {args.output_dir}")
+    save_pointing_rows([row for row, _ in test], args.output_dir / "test.parquet")
+    save_pointing_rows([row for row, _ in train[: args.train_size]], args.output_dir / "train.parquet")
+    save_pointing_rows([sft for _, sft in train[: args.train_size]], args.output_dir / "sft.parquet")
+    logger.info(f"{args.train_size} train (and SFT) and {len(test)} test questions written to {args.output_dir}")
 
 
 if __name__ == "__main__":

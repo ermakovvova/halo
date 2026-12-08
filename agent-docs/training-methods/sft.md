@@ -102,7 +102,7 @@ conversation_field: texts
 images_field: images
 ```
 
-Shipped configs: `examples/sft/qwen3_5/qwen3.5-9b-vl-ocr-olmocr.yaml`, `qwen3.5-9b-vl-docvqa.yaml`.
+Shipped configs: `examples/sft/qwen3_5/qwen3.5-9b-vl-ocr-olmocr.yaml`, `qwen3.5-9b-vl-docvqa.yaml`, `qwen3.5-2b-vl-robopoint-points.yaml`.
 
 `freeze_vision_tower: true`, `min_pixels` and `max_pixels` apply to every script with a vision path. `freeze_vision_tower: true` freezes the vision and audio towers and their projectors (`media_module_names`, `halo/models/introspection/module_tree.py`), training the text tower on image data; adapters freeze the base already and refuse it, as does a checkpoint with no tower. A trained tower takes batches mixing image and text rows under `torchrun`; [Shard groups](../parallelism/data-parallelism.md#shard-groups) names the two setups that refuse a batch with no image. Its blocks train under reentrant checkpointing too, adapters and a fine-tune of some blocks included ([Tower blocks](../parallelism/data-parallelism.md#tower-blocks-under-reentrant-checkpointing)).
 

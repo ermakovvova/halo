@@ -1,0 +1,48 @@
+# Qwen3.5-2B — SFT on RoboPoint's reference points for free-space questions (one GPU, full fine-tune), the warm start
+# for offline GRPO on the same questions (examples/grpo/offline/qwen3_5/offline-grpo-qwen3.5-2b-robopoint-regions.yaml).
+# Rows: sft.parquet from scripts/before_training/prepare_robopoint_regions.py.
+# Launch: python scripts/training/sft.py <this config>
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen3.5-2B
+freeze_vision_tower: true
+
+# --- Dataset ---
+# The prompt column holds the conversation; the images column fills its image placeholder.
+dataset:
+- path/to/robopoint-regions/sft.parquet
+test_size: 0.02
+
+# --- Sequence budget ---
+max_length: 4096                   # counts the image tokens; the VLM collator raises on an over-length row
+
+# --- Training ---
+assistant_message_template: "<|im_start|>assistant\n"
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 16
+num_train_epochs: 1.0
+learning_rate: 1.0e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 10
+
+# --- Output ---
+output_dir: checkpoints/qwen3.5-2b-vl-robopoint-points
+save_steps: 100
+eval_strategy: steps
+eval_steps: 50
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false
+
+# --- Tokens ---
+pad_token: <|endoftext|>
+eos_token: <|im_end|>

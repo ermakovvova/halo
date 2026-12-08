@@ -1,0 +1,56 @@
+# Offline GRPO — Qwen3.5-2B pointing at free space in RoboPoint images (one GPU, full fine-tune).
+# Rows: scripts/before_training/prepare_robopoint_regions.py, then 8 completions per question generated and scored by
+# scripts/inference/generation/generate_image_groups.py with
+# --rewards_config scripts/inference/generation/configs/pointing-where2place-rewards.yaml (same tag, max_points: 100).
+# See agent-docs/training-methods/grpo/offline.md#images.
+# Launch: python scripts/training/grpo/offline.py <this config>
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen3.5-2B
+freeze_vision_tower: true
+
+# --- Dataset ---
+# The groups file generate_image_groups.py wrote (keep it off the small root FS).
+dataset:
+- path/to/robopoint-train-groups.parquet
+test_size: 0.02
+
+# --- Offline GRPO Hyperparameters ---
+loss_type: dapo
+drop_degenerate_groups: true       # a group whose 8 completions all missed (or all hit) carries no advantage
+
+# --- Training ---
+# An image run forwards one row at a time on the chunked path, so the batch is 1 and accumulation sets the step.
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 16
+num_train_epochs: 1.0
+gradient_checkpointing: true
+learning_rate: 2.0e-06
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 10
+
+# --- Sequence Lengths ---
+max_prompt_length: 1024            # counts the image tokens; a longer prompt is dropped, not cut
+max_completion_length: 2048        # bounds the stored completions; generate them with a matching --max_tokens
+
+# --- Output ---
+output_dir: checkpoints/offline-grpo-qwen3.5-2b-robopoint-regions
+save_steps: 100
+eval_strategy: steps
+eval_steps: 50
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+
+# --- Generation Callback ---
+generate_eval_examples: false
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true

@@ -62,6 +62,13 @@ def build_pointing_row(row_id: str, category: str, question: str, image: bytes, 
     }
 
 
+def build_sft_row(row: dict, points: list[tuple[float, float]]) -> dict:
+    """The row as an SFT conversation: ``points`` (each axis in ``[0, 1]``) answered as ``INSTRUCTION`` asks."""
+    listed = ", ".join(f"({round(x * 1000)}, {round(y * 1000)})" for x, y in points)
+    answer = {"role": "assistant", "content": [{"type": "text", "text": f"<answer>[{listed}]</answer>"}]}
+    return {**row, "prompt": [*row["prompt"], answer]}
+
+
 def save_pointing_rows(rows: list[dict], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     Dataset.from_list(rows, features=FEATURES).to_parquet(path)
