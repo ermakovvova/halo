@@ -4,7 +4,8 @@ with, so a term prices a completion offline as it does online."""
 import inspect
 import json
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -38,16 +39,10 @@ def build_reward_functions(config_path: str | Path, *, with_reference: bool) -> 
     return build_trl_reward_functions(terms, RLVR_GRADERS, reference_column=_ANSWER if with_reference else None)
 
 
-async def score_rows(
-    rows: Sequence[Mapping[str, Any]],
-    functions: Sequence[Callable],
-    weights: Sequence[float],
-    *,
-    answer_field: str | None,
-) -> tuple[list[dict[str, Any]], int]:
-    """Each row with its ``rewards``, per completion the weighted sum of its terms TRL trains on, and the count of
-    completions dropped: one a term left without a score is not written, so no outage becomes a reward. A row left with
-    no completion is dropped."""
+async def price_completions(
+    rows: Sequence[Mapping[str, Any]], functions: Sequence[Callable], *, answer_field: str | None
+) -> list[tuple[float | None, ...]]:
+    """Per completion, in row order, each function's shaped score (``None`` where a term reached no verdict)."""
     pairs = [(row, completion) for row in rows for completion in row["completions"]]
     kwargs: dict[str, Any] = {"prompts": [row["prompt"] for row, _ in pairs], "completions": [c for _, c in pairs]}
     if answer_field is not None:
@@ -56,7 +51,16 @@ async def score_rows(
     for function in functions:
         values = function(**kwargs)
         columns.append(await values if inspect.isawaitable(values) else values)
-    per_completion = iter(zip(*columns, strict=True))
+    return list(zip(*columns, strict=True))
+
+
+def attach_rewards(
+    rows: Sequence[Mapping[str, Any]], priced: Sequence[tuple[float | None, ...]], weights: Sequence[float]
+) -> tuple[list[dict[str, Any]], int]:
+    """Each row with its ``rewards``, per completion the weighted sum of its terms TRL trains on, and the count of
+    completions dropped: one a term left without a score is not written, so no outage becomes a reward. A row left with
+    no completion is dropped."""
+    per_completion = iter(priced)
     scored, dropped = [], 0
     for row in rows:
         kept, rewards = [], []
@@ -72,30 +76,37 @@ async def score_rows(
     return scored, dropped
 
 
+@asynccontextmanager
+async def verified_scorers(functions: Sequence[Callable]) -> AsyncIterator[None]:
+    """Probes every external term's backend before any work, and closes each on the way out."""
+    scorers = [function.scorer for function in functions if isinstance(function, ScorerRewardFunction)]
+    try:
+        for scorer in scorers:
+            await scorer.verify()
+        yield
+    finally:
+        for scorer in scorers:
+            await scorer.aclose()
+
+
 async def run_offline_reward_scoring(
     config_path: str | Path, input_path: str | Path, output_path: str | Path, *, answer_field: str | None
 ) -> None:
     """Probes every external term, then writes each row of ``input_path`` (``prompt`` and ``completions``) to
     ``output_path`` with its ``rewards``. Raises when no row is left."""
     functions, weights = build_reward_functions(config_path, with_reference=answer_field is not None)
-    scorers = [function.scorer for function in functions if isinstance(function, ScorerRewardFunction)]
-    for scorer in scorers:
-        await scorer.verify()
     lines = Path(input_path).read_text(encoding="utf-8").splitlines()
     rows = [json.loads(line) for line in lines if line.strip()]
     written = dropped = 0
-    try:
+    async with verified_scorers(functions):
         with open(output_path, "w", encoding="utf-8") as out:
             for start in range(0, len(rows), ROWS_PER_BATCH):
-                scored, batch_dropped = await score_rows(
-                    rows[start : start + ROWS_PER_BATCH], functions, weights, answer_field=answer_field
-                )
+                batch = rows[start : start + ROWS_PER_BATCH]
+                priced = await price_completions(batch, functions, answer_field=answer_field)
+                scored, batch_dropped = attach_rewards(batch, priced, weights)
                 out.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in scored)
                 written += len(scored)
                 dropped += batch_dropped
-    finally:
-        for scorer in scorers:
-            await scorer.aclose()
     logger.info(f"Wrote {written} of {len(rows)} rows to {output_path}; {dropped} unscored completion(s) dropped")
     if not written:
         raise RuntimeError(f"no row of {input_path} kept a scored completion; check the reward terms' backends")

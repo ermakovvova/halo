@@ -83,6 +83,18 @@ def test_thinking_scores_zero_without_a_closing_tag():
     assert _grade(PointingTerm(), ["(700, 100)"]) == [1.0]
 
 
+def test_answer_tag_reads_only_the_last_tagged_answer():
+    """The plain-text reasoning names corners and object positions; only the tagged answer is the model's claim."""
+    term = PointingTerm(answer_tag="answer")
+    reasoned = "the mug spans (100, 900) to (200, 950). <answer>[(700, 100)]</answer>"
+    assert _grade(term, [reasoned, "(700, 100)", "<answer>(100, 900)</answer> then <answer>(700, 100)</answer>"]) == [
+        1.0,
+        0.0,
+        1.0,
+    ]
+    assert _grade(PointingTerm(), [reasoned]) == [1 / 3]
+
+
 def test_boxes_and_json_points_parse_as_intended():
     assert extract_points('[{"point_2d": [12, 34.5], "label": "cup"}]') == [(12.0, 34.5)]
     assert extract_points("bbox [1, 2, 3, 4]") == []
@@ -146,6 +158,8 @@ def test_the_term_parses_from_config_and_shapes_through_trl():
         ({"max_points": 0}, "max_points"),
         ({"distance_scale": -0.1}, "distance_scale"),
         ({"thinking": "yes"}, "thinking"),
+        ({"answer_tag": "<answer>"}, "answer_tag"),
+        ({"answer_tag": True}, "answer_tag"),
     ],
 )
 def test_bad_options_raise_at_config_time(spec, match):

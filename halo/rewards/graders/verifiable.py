@@ -58,7 +58,8 @@ class PointingTerm(RewardTerm):
     Points are ``(x, y)``, both axes normalized to ``[0, coordinate_scale]``; none, or more than ``max_points``,
     scores 0. A positive ``distance_scale`` credits a miss ``1 - d / distance_scale``, ``d`` its distance to the target
     over the diagonal. ``thinking`` marks a template that opens ``<think>`` in the prompt, so a completion without
-    ``</think>`` was cut inside its reasoning."""
+    ``</think>`` was cut inside its reasoning. ``answer_tag`` reads only the last ``<tag>...</tag>``, so coordinates
+    the model reasons over in plain text never score; a completion without it has no points."""
 
     source: ClassVar[str] = "pointing"
 
@@ -67,6 +68,7 @@ class PointingTerm(RewardTerm):
     max_points: int = 8
     distance_scale: float = 0.0
     thinking: bool = False
+    answer_tag: str | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -74,6 +76,10 @@ class PointingTerm(RewardTerm):
         require_int(self.owner, ge=1, max_points=self.max_points)
         require_finite(self.owner, ge=0, distance_scale=self.distance_scale)
         require_bool(self.owner, thinking=self.thinking)
+        if self.answer_tag is not None and not (
+            isinstance(self.answer_tag, str) and re.fullmatch(r"[A-Za-z_][\w-]*", self.answer_tag)
+        ):
+            raise ValueError(f"{self.owner}: answer_tag must be a tag name such as 'answer', got {self.answer_tag!r}")
 
     @property
     def reads_answer(self) -> bool:
@@ -116,12 +122,18 @@ def _format_grader(term: FormatTerm):
     return grader
 
 
-def extract_points(text: str, *, thinking: bool = False) -> list[tuple[float, float]]:
+def extract_points(text: str, *, thinking: bool = False, answer_tag: str | None = None) -> list[tuple[float, float]]:
     """Every bracketed ``(x, y)`` pair after the last ``</think>``, so points the model only considered never score; a
-    completion cut inside its reasoning (a ``<think>`` never closed, or no ``</think>`` under ``thinking``) has none."""
+    completion cut inside its reasoning (a ``<think>`` never closed, or no ``</think>`` under ``thinking``) has none.
+    With ``answer_tag``, only the pairs inside the last ``<answer_tag>...</answer_tag>`` count."""
     _, closed, answer = text.rpartition("</think>")
     if "<think>" in answer or (thinking and not closed):
         return []
+    if answer_tag is not None:
+        tagged = re.findall(rf"<{answer_tag}>(.*?)</{answer_tag}>", answer, re.DOTALL)
+        if not tagged:
+            return []
+        answer = tagged[-1]
     pairs = _POINT.findall(answer)
     return [(float(px or bx), float(py or by)) for px, py, bx, by in pairs]
 
@@ -153,7 +165,7 @@ def _pointing_grader(term: PointingTerm):
             if key not in regions:
                 regions[key] = MaskRegion.from_coco_rle(target)
             region = regions[key]
-            points = extract_points(completion_text(completion), thinking=term.thinking)
+            points = extract_points(completion_text(completion), thinking=term.thinking, answer_tag=term.answer_tag)
             if not points or len(points) > term.max_points:
                 rewards.append(0.0)
                 continue

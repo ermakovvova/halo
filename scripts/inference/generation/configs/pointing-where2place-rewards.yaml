@@ -1,0 +1,13 @@
+# Reward terms for Where2Place pointing (scripts/before_training/prepare_where2place.py): points on 0-1000 inside
+# <answer></answer>; the benchmark caps no count, so max_points sits above any answer's. `untagged`, at weight 0, scores
+# every pair outside the reasoning, tag or not: it separates a model that points badly from one that skips the format.
+# Evaluate: halo run generate-image-groups --model <served> --dataset data/where2place.parquet \
+#   --rewards_config scripts/inference/generation/configs/pointing-where2place-rewards.yaml --output_path <out>.parquet
+rewards:
+  - source: pointing
+    answer_tag: answer
+    max_points: 100
+  - source: pointing
+    name: untagged
+    weight: 0.0
+    max_points: 100

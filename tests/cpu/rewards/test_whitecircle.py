@@ -19,7 +19,12 @@ import ray
 import whitecircle as wc
 from whitecircle import _base_client as wc_base_client
 
-from halo.entrypoints.offline_reward_scoring import build_reward_functions, run_offline_reward_scoring, score_rows
+from halo.entrypoints.offline_reward_scoring import (
+    attach_rewards,
+    build_reward_functions,
+    price_completions,
+    run_offline_reward_scoring,
+)
 from halo.rewards.composer import RewardComposer, build_scorer
 from halo.rewards.graders.verifiable import RLVR_REWARD_SOURCES
 from halo.rewards.samples import ScoringSample
@@ -2613,7 +2618,8 @@ def test_offline_rewards_match_the_online_terms(server, tmp_path):
         "completions": [[{"role": "assistant", "content": c}] for c in ("\\boxed{4}", "\\boxed{5}", "fail")],
         "answer": "4",
     }
-    [scored], dropped = asyncio.run(score_rows([row], functions, weights, answer_field="answer"))
+    priced = asyncio.run(price_completions([row], functions, answer_field="answer"))
+    [scored], dropped = attach_rewards([row], priced, weights)
     # \boxed{4}: correct and clean; \boxed{5}: wrong and flagged; "fail": the check failed, so it is not written.
     assert scored["rewards"] == [1.5, 0.0] and dropped == 1
     assert scored["completions"] == row["completions"][:2]
