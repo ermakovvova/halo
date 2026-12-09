@@ -28,9 +28,9 @@ SM90_VERIFIED_FLA = frozenset({"0.6.0"})
 # Prefix of the device names fla's kernel runs on: every H100 SKU is taken as the one verified.
 SM90_VERIFIED_DEVICE = "NVIDIA H100"
 SM90_VERIFIED_HEAD_DIM = 128
-# (query/key heads, value heads) of the verified calls, each its own compiled kernel, on one row (the packed
-# layout the padding-free collators emit, with int32 cu_seqlens): the delta rule's 16 key heads for Qwen3.5's 32, 48
-# and 64 value heads, Lightning Attention-2's 16 for 16.
+# (query/key heads, value heads) of the verified calls, each its own compiled kernel, on one row packed with int32
+# cu_seqlens (unpacked rows run as one): the delta rule's 16 key heads for Qwen3.5's 32, 48 and 64 value
+# heads, Lightning Attention-2's 16 for 16.
 SM90_VERIFIED_DELTA_RULE_HEADS = frozenset({(16, 32), (16, 48), (16, 64)})
 SM90_VERIFIED_LIGHTNING_HEADS = frozenset({(16, 16)})
 
@@ -59,6 +59,29 @@ def _past_sm90_refusal(function: types.FunctionType) -> types.FunctionType:
 
 # fla's Triton kernel launch, undecorated as fla's own backend dispatch calls it, without the refusal.
 chunk_bwd_dqkwg_triton = _past_sm90_refusal(inspect.unwrap(fla_chunk_o.chunk_bwd_dqkwg))
+
+
+def chunk_bwd_dqkwg_rows_as_documents(q, k, v, do, h, dh, w=None, g=None, dv=None, cu_seqlens=None, **kwargs):
+    """fla's kernel on a verified call, unpacked rows run as one packed row holding each as a document: the kernel
+    compiles per batch size, so every batch takes the one packed form."""
+    if cu_seqlens is not None:
+        return chunk_bwd_dqkwg_triton(q, k, v, do, h, dh, w=w, g=g, dv=dv, cu_seqlens=cu_seqlens, **kwargs)
+    kwargs.pop("chunk_indices", None)
+    batch, length = k.shape[:2]
+    chunks = h.shape[1]
+    packed = [
+        x if x is None else x.reshape(1, batch * x.shape[1], *x.shape[2:]) for x in (q, k, v, do, h, dh, w, g, dv)
+    ]
+    int32 = {"dtype": torch.int32, "device": k.device}
+    starts = torch.arange(0, (batch + 1) * length, length, **int32)
+    # Built here from the uniform layout: fla's own build reads the chunk count on the host.
+    chunk_indices = torch.stack(
+        [torch.arange(batch, **int32).repeat_interleave(chunks), torch.arange(chunks, **int32).repeat(batch)], 1
+    )
+    grads = chunk_bwd_dqkwg_triton(
+        *packed[:6], w=packed[6], g=packed[7], dv=packed[8], cu_seqlens=starts, chunk_indices=chunk_indices, **kwargs
+    )
+    return tuple(x if x is None else x.view(batch, length, *x.shape[2:]) for x in grads)
 
 
 def is_gated_backward_refused() -> bool:
@@ -134,8 +157,10 @@ def _find_unverified_form(
     delta_rule = w is not None
     verified_heads = SM90_VERIFIED_DELTA_RULE_HEADS if delta_rule else SM90_VERIFIED_LIGHTNING_HEADS
     heads = (k.shape[2], v.shape[2])
-    if k.shape[0] != 1 or heads not in verified_heads:
-        return f"Halo verified fla's kernel on SM90 on one row only, at (key, value) heads {sorted(verified_heads)}"
+    if k.shape[0] != 1 and (cu_seqlens is not None or chunk_indices is not None):
+        return "fla takes cu_seqlens on one row only"
+    if heads not in verified_heads:
+        return f"Halo verified fla's kernel on SM90 at (key, value) heads {sorted(verified_heads)} only"
     if any(x.dtype != torch.bfloat16 for x in (q, k, v, do, w, dv) if x is not None) or g.dtype != torch.float32:
         return "Halo verified fla's kernel on SM90 on bf16 inputs and fp32 gates only"
     if (
@@ -325,7 +350,7 @@ class VerifiedTritonGatedBackwardBackend(BaseBackend):
             return False, form
         return True, None
 
-    chunk_bwd_dqkwg = staticmethod(chunk_bwd_dqkwg_triton)
+    chunk_bwd_dqkwg = staticmethod(chunk_bwd_dqkwg_rows_as_documents)
 
 
 class TorchGatedBackwardBackend(BaseBackend):

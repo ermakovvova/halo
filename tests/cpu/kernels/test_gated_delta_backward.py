@@ -17,6 +17,7 @@ import triton
 from fla import backends as fla_backends
 from fla.ops.common import chunk_o
 from fla.ops.common.backends.tilelang import CommonTileLangBackend
+from fla.ops.utils.index import prepare_chunk_indices
 
 from halo.kernels import gated_delta_backward
 from halo.kernels.fla_launch import apply_fla_launch_options
@@ -293,7 +294,16 @@ def _case(changes, accepted, case_id, flags=HOPPER_TRITON_3_6, version=VERIFIED)
         _case(_lightning_call(v=_meta(torch.bfloat16, heads=32)), False, "lightning_value_heads_32"),
         _case({"v": _meta(torch.bfloat16, heads=16)}, False, "delta_rule_value_heads_16"),
         _case({"v": _meta(torch.bfloat16, heads=40)}, False, "value_heads_40"),
-        _case({"k": _meta(torch.bfloat16, batch=2), "v": _meta(torch.bfloat16, batch=2)}, False, "batch_2"),
+        _case({"k": _meta(torch.bfloat16, batch=2), "v": _meta(torch.bfloat16, heads=32, batch=2)}, True, "batch_2"),
+        _case(
+            {
+                "k": _meta(torch.bfloat16, batch=2),
+                "v": _meta(torch.bfloat16, heads=32, batch=2),
+                "cu_seqlens": torch.zeros(3, dtype=torch.int32, device="meta"),
+            },
+            False,
+            "batch_2_with_cu_seqlens",
+        ),
         _case({"k": _meta(torch.bfloat16, 64)}, False, "other_width"),
         _case({"cu_seqlens": torch.empty(3, dtype=torch.int64, device="meta")}, False, "int64_cu_seqlens"),
         _case({"g": torch.empty(1, 64, 32, dtype=torch.bfloat16, device="meta")}, False, "bf16_gates"),
@@ -369,9 +379,9 @@ def test_an_fla_install_without_its_metadata_is_unverified(monkeypatch):
     [
         ({}, None),
         ({"k": _meta(torch.bfloat16, 64), "v": _meta(torch.bfloat16, 64)}, f"head width {SM90_VERIFIED_HEAD_DIM}"),
-        ({"k": _meta(torch.bfloat16, batch=2), "v": _meta(torch.bfloat16, batch=2)}, "on one row only"),
+        ({"v": _meta(torch.bfloat16, heads=40)}, "(key, value) heads"),
     ],
-    ids=["verified_form", "other_width", "batch_2"],
+    ids=["verified_form", "other_width", "other_heads"],
 )
 def test_the_torch_backward_names_a_form_halo_did_not_verify_once(monkeypatch, caplog, changes, named):
     """Under verified releases the load says nothing, so the torch backend names the call's form itself."""
@@ -410,6 +420,45 @@ def test_flas_kernel_runs_past_its_refusal_while_fla_keeps_it(monkeypatch):
     with pytest.raises(RuntimeError, match="#640"):
         inspect.unwrap(chunk_o.chunk_bwd_dqkwg)(**call)
     assert len(launches) == 1 and chunk_o.TRITON_ABOVE_3_7_1 is False
+
+
+@pytest.mark.parametrize("batch", [1, 3])
+def test_unpacked_rows_run_as_one_packed_row(monkeypatch, batch):
+    """Each row becomes a document of one packed row with int32 cu_seqlens and chunk indices built on the device, the
+    form Halo verified, and each gradient comes back in its row's place."""
+    length, heads, value_heads, width = 100, 2, 4, 8
+    seen = {}
+
+    def kernel(q, k, v, do, h, dh, w=None, g=None, dv=None, cu_seqlens=None, **kwargs):
+        seen.update(k=k, h=h, g=g, cu_seqlens=cu_seqlens, kwargs=kwargs)
+        return q.clone(), k * 2, w * 3, g * 4
+
+    monkeypatch.setattr(gated_delta_backward, "chunk_bwd_dqkwg_triton", kernel)
+    rand = lambda *shape: torch.randn(*shape)  # noqa: E731
+    chunks = -(-length // 64)
+    call = {
+        "q": rand(batch, length, heads, width),
+        "k": rand(batch, length, heads, width),
+        "v": rand(batch, length, value_heads, width),
+        "do": rand(batch, length, value_heads, width),
+        "h": rand(batch, chunks, value_heads, width, width),
+        "dh": rand(batch, chunks, value_heads, width, width),
+        "w": rand(batch, length, value_heads, width),
+        "g": rand(batch, length, value_heads),
+        "dv": rand(batch, length, value_heads, width),
+        "scale": 0.5,
+        "chunk_indices": None,
+    }
+    dq, dk, dw, dg = VerifiedTritonGatedBackwardBackend.chunk_bwd_dqkwg(**call)
+    assert seen["k"].shape == (1, batch * length, heads, width)
+    assert seen["h"].shape == (1, batch * chunks, value_heads, width, width)
+    assert seen["cu_seqlens"].dtype == torch.int32 and seen["cu_seqlens"].tolist() == list(range(0, 101 * batch, 100))
+    chunk_indices = seen["kwargs"].pop("chunk_indices")
+    assert chunk_indices.dtype == torch.int32
+    assert torch.equal(chunk_indices, prepare_chunk_indices(seen["cu_seqlens"], 64))
+    assert torch.equal(seen["g"][0, -length:], call["g"][-1]) and seen["kwargs"] == {"scale": 0.5}
+    assert torch.equal(dq, call["q"]) and torch.equal(dk, call["k"] * 2)
+    assert torch.equal(dw, call["w"] * 3) and torch.equal(dg, call["g"] * 4)
 
 
 def test_the_refusal_is_the_only_read_of_flas_version_flag():

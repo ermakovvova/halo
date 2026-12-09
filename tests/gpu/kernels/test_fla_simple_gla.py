@@ -44,6 +44,8 @@ TOL_GRAD_FRO = 2e-2
 # The other documents' state, when it crosses, moves the output by many times the bar.
 CROSSING_O_MAXREL_MIN = 1e-1
 OP_INPUTS = ("q", "k", "v", "g")
+# (rows, row length) of padded batches cut from the packed tokens, each row ending in a partial chunk.
+BATCHES = ((2, 2000), (5, 700))
 GRADS = tuple(f"d{name}" for name in OP_INPUTS)
 
 
@@ -121,10 +123,19 @@ def _check_dropped_boundaries_miss(leaves, reference) -> None:
     )
 
 
+def _batch(leaves, rows: int, length: int) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """A padded batch of ``rows`` rows cut from the packed tokens, and the recurrence on its rows in the batch's shape."""
+    tokens = {name: tensor[:, : rows * length] for name, tensor in leaves.items()}
+    reference = _reference(tokens, tuple(range(0, rows * length + 1, length)))
+    as_batch = lambda tensors: {name: t.reshape(rows, length, *t.shape[2:]) for name, t in tensors.items()}  # noqa: E731
+    return as_batch(tokens), as_batch(reference)
+
+
 def _check_every_backward_config(leaves, reference, one_document) -> None:
-    """The packed row, with the int32 ``cu_seqlens`` the collators pass, and the one document Ring passes without
-    them, with each autotune config of fla's gated chunk backward pinned in turn, through Halo's verified backend and
-    never the torch one, at the heads Halo verified."""
+    """The packed row, with the int32 ``cu_seqlens`` the collators pass, the one document Ring passes without them, and
+    padded batches whose rows end in a partial chunk, with each autotune config of fla's gated chunk backward pinned
+    in turn, through Halo's verified backend and never the torch one, at the heads Halo verified."""
+    batches = [_batch(leaves, rows, length) for rows, length in BATCHES]
     with (
         calls_to(VerifiedTritonGatedBackwardBackend) as kernel_calls,
         calls_to(TorchGatedBackwardBackend) as torch_calls,
@@ -135,8 +146,11 @@ def _check_every_backward_config(leaves, reference, one_document) -> None:
             pin(config)
             _check_exact_and_repeatable(leaves, reference, CU_SEQLENS)
             _check_exact_and_repeatable(leaves, one_document, None)
+            for batch, batch_reference in batches:
+                _check_exact_and_repeatable(batch, batch_reference, None)
+    planned = {(1, HEADS, HEADS)} | {(rows, HEADS, HEADS) for rows, _ in BATCHES}
     assert not torch_calls, "the gated chunk backward ran on the torch backend"
-    assert set(kernel_calls) == {(1, HEADS, HEADS)}, f"Halo's verified backend ran {set(kernel_calls)}"
+    assert set(kernel_calls) == planned, f"Halo's verified backend ran {set(kernel_calls)}, not {planned}"
     assert {(HEADS, HEADS)} == SM90_VERIFIED_LIGHTNING_HEADS, "a verified head count went unchecked"
 
 

@@ -2,7 +2,7 @@
 """fla's gated chunk backward at Qwen3.5's GatedDeltaNet shapes against an fp32 recurrence. Where fla refuses its
 Triton kernel and Halo has not verified it (SM90, fla #640), the op trains through the torch backward. Elsewhere the
 torch backward, forced, matches fla's kernel and the recurrence; under verified releases on SM90 fla's kernel matches
-both at every autotune config, run to run, at every (batch, heads) Halo verified.
+both at every autotune config, run to run, at every head count Halo verified, padded batches included.
 """
 
 import contextlib
@@ -44,6 +44,8 @@ TOL_GRAD_REL = 2e-2
 TOL_KERNEL_MAXREL = 2e-2
 # One unpacked row of the same tokens, ending in a partial 64-token chunk.
 UNPACKED_LENGTH = 4000
+# (rows, row length) of padded batches cut from the same tokens, each row ending in a partial chunk.
+BATCHES = ((2, 2000), (5, 700))
 
 
 def _inputs(device, value_heads: int = VALUE_HEADS) -> dict[str, torch.Tensor]:
@@ -144,14 +146,33 @@ def _torch_backward_only():
 
 def _check_flas_kernel_at_every_config(device, reference) -> None:
     """The op's gradients through fla's Triton kernel, each autotune config pinned in turn and run twice, at each value
-    head count Halo verified, on the packed row and on one unpacked row ending in a partial chunk: the same bits both
-    times, within the recurrence's tolerances of the torch backward (itself held to the recurrence) and of the
-    recurrence on the 32-head packed row, through Halo's verified backend only and at exactly the heads planned."""
+    head count Halo verified, on the packed row, on one unpacked row and on padded batches, rows ending in a partial
+    chunk: the same bits both times, within the recurrence's tolerances of the torch backward (itself held to the
+    recurrence) and of the recurrence on the 32-head packed row and batches, through Halo's verified backend only and
+    at exactly the (batch, heads) planned."""
     layouts = []
+    references = {f"packed HV={VALUE_HEADS}": reference}
     for value_heads in sorted(value for _, value in SM90_VERIFIED_DELTA_RULE_HEADS):
         leaves = _inputs(device, value_heads)
         unpacked = {name: tensor[:, :UNPACKED_LENGTH] for name, tensor in leaves.items()}
         layouts += [(f"packed HV={value_heads}", leaves, CU_SEQLENS), (f"unpacked HV={value_heads}", unpacked, None)]
+        layouts += [
+            (
+                f"batch {rows}x{length} HV={value_heads}",
+                {
+                    name: tensor[:, : rows * length].reshape(rows, length, *tensor.shape[2:])
+                    for name, tensor in leaves.items()
+                },
+                None,
+            )
+            for rows, length in BATCHES
+        ]
+        if value_heads == VALUE_HEADS:
+            for rows, length in BATCHES:
+                tokens = {name: tensor[:, : rows * length] for name, tensor in leaves.items()}
+                references[f"batch {rows}x{length} HV={value_heads}"] = _reference(
+                    tokens, tuple(range(0, rows * length + 1, length))
+                )
     with _torch_backward_only():
         expected = [_run(inputs, cu_seqlens) for _, inputs, cu_seqlens in layouts]
     with (
@@ -165,10 +186,11 @@ def _check_flas_kernel_at_every_config(device, reference) -> None:
                 first, second = (_run(inputs, cu_seqlens) for _ in range(2))
                 label = f"{layout} num_warps={config.num_warps} num_stages={config.num_stages}"
                 _check_matches_recurrence(first, torch_result, f"{label} vs torch backward")
-                if layout == f"packed HV={VALUE_HEADS}":
-                    _check_matches_recurrence(first, reference, label)
+                if layout in references:
+                    as_one_row = {name: tensor.reshape(1, -1, *tensor.shape[2:]) for name, tensor in first.items()}
+                    _check_matches_recurrence(as_one_row, references[layout], label)
                 assert all(torch.equal(first[n], second[n]) for n in GRADS), f"{label}: two runs differ"
-    planned = {(1, HEADS, value_heads) for value_heads in (inputs["v"].shape[2] for _, inputs, _ in layouts)}
+    planned = {(inputs["k"].shape[0], HEADS, inputs["v"].shape[2]) for _, inputs, _ in layouts}
     assert not torch_calls, "the gated chunk backward ran on the torch backend"
     assert set(kernel_calls) == planned, f"Halo's verified backend ran {set(kernel_calls)}, not {planned}"
     assert {call[1:] for call in planned} == SM90_VERIFIED_DELTA_RULE_HEADS, "a verified head count went unchecked"
