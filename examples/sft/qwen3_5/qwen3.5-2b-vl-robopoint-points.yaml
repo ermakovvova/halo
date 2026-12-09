@@ -1,7 +1,12 @@
-# Qwen3.5-2B — SFT on RoboPoint's reference points for free-space questions (one GPU, full fine-tune), the warm start
-# for offline GRPO on the same questions (examples/grpo/offline/qwen3_5/offline-grpo-qwen3.5-2b-robopoint-regions.yaml).
+# Qwen3.5-2B — SFT on RoboPoint's reference points for free-space questions (one GPU, full fine-tune).
 # Rows: sft.parquet from scripts/before_training/prepare_robopoint_regions.py.
 # Launch: python scripts/training/sft.py <this config>
+# Rounds on the model's own best answers: sample 8 completions per train question from the last checkpoint with
+# scripts/inference/generation/generate_image_groups.py (--dataset train.parquet, --num_generations 8,
+# --temperature 1.0, --rewards_config scripts/inference/generation/configs/pointing-robopoint-train-rewards.yaml,
+# --chat_template_kwargs '{"enable_thinking": false}'), keep each question's best with
+# scripts/before_training/select_best_completions.py --min_reward 1.0, then train on those rows from that checkpoint:
+# --model_name_or_path=<checkpoint> --learning_rate=5e-6.
 
 # --- Model ---
 model_name_or_path: Qwen/Qwen3.5-2B
