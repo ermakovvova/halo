@@ -190,7 +190,7 @@ def run(args: argparse.Namespace) -> int:
 
 def report(args: argparse.Namespace) -> int:
     points = sorted(
-        (json.loads(path.read_text()) for directory in args.dirs for path in Path(directory).glob("*x*.json")),
+        (json.loads(path.read_text()) for directory in args.dirs for path in Path(directory).glob("[0-9]*x[0-9]*.json")),
         key=lambda point: (point["seq"], point["batch"]),
     )
     for point in points:
