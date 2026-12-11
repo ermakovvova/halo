@@ -28,13 +28,13 @@ track: "ft-hf"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Qwen3.5-2B learns to point at free space: SFT on RoboPoint, then two rounds on its own best answers"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Full fine-tune of Qwen/Qwen3.5-2B on one H100 to answer free-space pointing questions (\"point to a spot where the mug fits\") with coordinates inside the free region. Three SFT rounds with Halo: first on RoboPoint's reference points, then twice on the model's own best of 8 sampled answers per question, scored by a new pointing reward (halo/rewards/graders/regions.py) that measures how many predicted points fall inside the region. On Where2Place, scored by the share of answer points inside the free-space mask, the base model gets 0.21 and the trained one 0.47. Offline GRPO on the same groups did worse than SFT and is not in the recipe."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "bash scripts/inference/generation/eval_where2place.sh ermakovvova/qwen3.5-2b-free-space-pointing /tmp/where2place"       # ONE command that reproduces your result
+  config: "examples/sft/qwen3_5/qwen3.5-2b-vl-robopoint-points.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  hardware: "H100"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 5     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,22 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: "Where2Place free-space pointing score: share of answer points inside the free-space mask, averaged over the 100 questions"        # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "fraction (0 to 1)"
+  baseline: 0.2055    # headline number WITHOUT your change (base commit, or the base model)
+  value: 0.4689       # the same WITH it
+  repeats: 3     # how many times you measured each side. At least 3.
+  seed: 42
+  conditions: "Where2Place, 100 questions; greedy (temperature 0), thinking off, max_tokens 2048; transformers serve with continuous batching in the halo:hopper image, 1x H100. An answer cut at max_tokens scores 0 (base: 4, 5, 4 of 100; trained: 0). Base 0.2063, 0.2035, 0.2066; trained 0.4667, 0.4700, 0.4700; the headline is the mean of three runs. seed is the training seed."    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+    - {label: "Where2Place run 1", baseline: 0.2063, value: 0.4667}
+    - {label: "Where2Place run 2", baseline: 0.2035, value: 0.4700}
+    - {label: "Where2Place run 3", baseline: 0.2066, value: 0.4700}
+  # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -102,15 +106,15 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
+  checkpoint: "https://huggingface.co/ermakovvova/qwen3.5-2b-free-space-pointing"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
+  recipe: "examples/sft/qwen3_5/qwen3.5-2b-vl-robopoint-points.yaml"            # path of the Halo config you trained with
+  command: "python scripts/training/sft.py examples/sft/qwen3_5/qwen3.5-2b-vl-robopoint-points.yaml, then two rounds from the last checkpoint with --model_name_or_path=<checkpoint> --learning_rate=5e-6 on the rows of select_best_completions.py, as the recipe header says"           # the training command you ran. Its seed goes in result.seed.
+  dataset: "https://huggingface.co/datasets/ermakovvova/robopoint-free-space-sft"           # where your FULL training dataset is, on HuggingFace
+  dataset_code: "scripts/before_training/prepare_robopoint_regions.py, scripts/inference/generation/generate_image_groups.py, scripts/before_training/select_best_completions.py"      # path of the code that generated it
+  generated_with: ["self: Qwen/Qwen3.5-2B fine-tuned (rounds 1 and 2 sample from the previous round's checkpoint)"]    # models that generated the data, each as "<service>: <model>"
+  eval_command: "bash scripts/inference/generation/eval_where2place.sh <model> /tmp/where2place"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
+  eval_data: "https://huggingface.co/datasets/wentao-yuan/where2place"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
@@ -120,8 +124,8 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: "Modal: every GPU job, on single H100s with the public Halo image. The three SFT rounds (25, 16 and 20 minutes), sampling 8 answers per training question for rounds 2 and 3, the offline GRPO runs that did not make the recipe, and every eval. A Modal volume held the data and checkpoints between steps."          # which partner platforms you used, and for what
+  url: "https://huggingface.co/spaces/ermakovvova/free-space-pointing"           # where to look at what you built, for example a demo
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -149,17 +153,17 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+builds_on: ["RoboPoint training data: https://huggingface.co/datasets/wentao-yuan/robopoint-data", "Where2Place benchmark: https://huggingface.co/datasets/wentao-yuan/where2place"]       # anyone else's published work you reused. You only get credit for what you add on top.
+writeup: "https://huggingface.co/spaces/ermakovvova/free-space-pointing"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+agents: [{name: "Claude Code", model: "claude-opus-5-5"}]          # coding agents used: - {name: "Claude Code", model: "..."}
+notes: "The eval scripts and the pointing reward are new in this submission, so run.command does not exist at base_commit; the comparison is the base model against the trained one through the same eval_command. Training ran on Modal (1x H100): 25, 16 and 20 minutes for the three SFT rounds. The training questions come from RoboPoint and the eval from Where2Place; an overlap check found no shared image or question."           # free form: anything else the judges should know
+limitations: "Tested on one benchmark (Where2Place, 100 questions) and on held-out RoboPoint questions (0.14 to 0.61). The model answers with thinking off; with thinking on it was not measured. Offline GRPO on the same groups lowered the score and is not in the recipe. No general benchmark was run for regressions. The base model writes longer answers, so its eval takes about 22 minutes on an H100 against about 5 for the trained one."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "Qwen/Qwen3.5-2B"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}

@@ -1,42 +1,41 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: ft-hf
+- Model: Qwen/Qwen3.5-2B
+- Best-use tracks: modal
+- Team lead: @ermakovvova
+- Branch of the public fork that holds the final code: ft-hf
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Qwen3.5-2B learns to answer free-space pointing questions, such as where on a table a mug still fits, with points that land inside the free region. The model was fully fine-tuned with Halo's SFT trainer on one H100 in three rounds. Round one trains on RoboPoint's reference points. Rounds two and three train on the model's own best answer out of 8 samples per question, scored by a new pointing reward (`halo/rewards/graders/regions.py`) that counts how many predicted points fall inside the region. Offline GRPO on the same scored groups lowered the score, so it is not part of the recipe.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Where2Place, 100 questions, scored as the share of answer points inside the free-space mask: 0.2055 for the base model and 0.4689 after training, each the mean of 3 runs. Conditions: 1x H100, greedy decoding, thinking off, max_tokens 2048, `transformers serve` in the `halo:hopper` image, training seed 42. An answer cut at max_tokens scores 0.
+
+- Run 1: 0.2063 → 0.4667
+- Run 2: 0.2035 → 0.4700
+- Run 3: 0.2066 → 0.4700
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+bash scripts/inference/generation/eval_where2place.sh ermakovvova/qwen3.5-2b-free-space-pointing /tmp/where2place
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+One H100, about 5 minutes for the trained model. The same command with `Qwen/Qwen3.5-2B` scores the base model, which takes about 22 minutes because its answers are longer. Writeup: https://huggingface.co/spaces/ermakovvova/free-space-pointing. Training follows the header of `examples/sft/qwen3_5/qwen3.5-2b-vl-robopoint-points.yaml`.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+- RoboPoint training data: https://huggingface.co/datasets/wentao-yuan/robopoint-data
+- Where2Place benchmark: https://huggingface.co/datasets/wentao-yuan/where2place
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Measured on Where2Place and on held-out RoboPoint questions only; no general benchmark was run for regressions. Thinking mode was not measured. The eval scripts are new in this submission, so the reproduce command does not exist at the base commit.
 
 ## Acknowledgment
 
